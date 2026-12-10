@@ -1,0 +1,51 @@
+# bbcp_transfer_ui: project notes for Claude
+
+## What this is
+Fast transfer of large video files (3 Gbps target, 65 to 80 ms RTT, 10G ends) between two bare-metal
+Ubuntu 24.04 Desktop machines. Every machine is both sender and receiver. The user usually sends a few big
+files, not many small ones. The user is replacing Signiant. Setup guide (Claude Docs):
+https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
+
+- `app/transfer_ui.py`: standard-library-only web page (port 8080) run by systemd as the admin user. Pick files from
+  drives/NAS, queue, send with bbcp (or rclone), optional move-to-`_Sent` on source and destination subfolder.
+  Tabs: Choose files, Transfers, Tests (link, iperf3, source read, receiver write). Receiver and folder are set from
+  the page (the "Receiver" chip); the saved choice lives in `<state>.dest` and overrides `--dest` on restart.
+- `install.sh`: idempotent installer (default role `both`). Builds bbcp from the pinned ICRAR commit.
+- `config/`: sysctl tuning (BBR, fq, 64 MB buffers), polkit rule for udisks, systemd unit template.
+
+## Decisions already made
+- Ubuntu 24.04 Desktop on both ends (staff manage them at the keyboard), Cockpit for admin, bbcp as the engine
+  (rclone `--tool rclone --jobs 6` is only a fallback, untested at 3 Gbps). External access hardening deferred.
+- Sender "headless" use: drives are mounted through udisks2 (Mount/Eject buttons); NAS shares are CIFS mounts under
+  `/mnt` with no `x-systemd.automount` (autofs is hidden from the page).
+- Page password comes from `$TRANSFER_UI_PASSWORD` (`/etc/transfer-ui.env`, mode 600), not argv.
+- Names used in docs: "sender" and "receiver", not city names.
+
+## bbcp facts (verified on 24.04 / GCC 13, ICRAR fork commit eaa53b6, version 17.12.00.00.0)
+- Needs `ENVCFLAGS="-Dunix -D_BSD -D_ALL_SOURCE -std=gnu++11"` and `LNXLIBS64="-lpthread -lrt -lz -lcrypto"`.
+  The SLAC git server hangs, so use the GitHub fork. Same binary must be on both ends.
+- **Always run with `-n -j`.** By default the receiver reports its own hostname and the sender connects to that name,
+  not to the IP typed (fails with no DNS; Ubuntu maps the hostname to 127.0.1.1). `-j` (not in `bbcp -h`) uses the typed
+  address. Confirmed with strace in a test where the hostname resolved elsewhere.
+- **A bare relative source (`bbcp test.bin host:/x`) segfaults at exit (signal 11, exit 255)** though data arrives.
+  `./test.bin` or an absolute path is fine. The page uses absolute paths.
+- `-r` is recursive (not a rate limit; `-x` is). `-P` prints about once a second despite the help text.
+  Data port defaults to 5031; all streams use that one port. Progress line: `bbcp: 261209 16:33:58  6% done; 20.1 MB/s`.
+- The page accepts a nonzero exit from the tool only if remote size matches and local and remote sha256 match.
+
+## Network gotchas found in testing
+- Two ports on one subnet (1G LAN plus 10G direct) make Linux reply on the wrong port and transfers hang. Give the
+  direct 10G link its own subnet (the user used 10.1.1.1 and 10.1.1.2, no gateway) and use those addresses as the destination.
+- Receiver ports: TCP 22 and 5031 from the sender only. Never forward 9090 (Cockpit) or 8080 (page). iperf3 needs 5201.
+- Public port 22 is acceptable only with key-only logins, `AllowUsers`, fail2ban, or (better) a source-IP restriction or VPN.
+
+## Test results so far (LAN bench)
+- Single 30 GB file from a Samsung T7 to the receiver's NVMe over the direct 10G link: about 3.5 to 4 Gbps. Not yet
+  split into network, drive-read and disk-write ceilings (use the Tests tab). Not yet tested over the real WAN.
+
+## Open items
+- Real WAN test (65 to 80 ms): confirm BBR and buffers, raise `--streams` if below 3 Gbps, check shared uplink.
+- Run `install.sh` on a fresh Ubuntu machine (only dry-run and syntax checked so far).
+- Optional: two-way/multi-sender section in the setup doc; multi-destination dropdown; per-sender landing folders
+  when several senders write to one receiver; `watch_and_send.py` (old folder watcher) is superseded and not in the repo.
+- GitHub: repo `sissylettice/bbcp_transfer_ui`; no license file yet.
