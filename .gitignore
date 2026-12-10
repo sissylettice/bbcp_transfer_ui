@@ -1,0 +1,4 @@
+*.pyc
+__pycache__/
+transfer_ui_state.json*
+transfer_ui.log

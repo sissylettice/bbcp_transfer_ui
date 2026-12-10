@@ -1,0 +1,56 @@
+# bbcp_transfer_ui
+
+Fast file transfer for large media files between two Ubuntu 24.04 machines over a long 10 Gbps path
+(tested design target: about 3 Gbps at 65 to 80 ms). It sets up TCP tuning, [bbcp](https://github.com/ICRAR/bbcp),
+Cockpit, and a small web page on the **sender** for picking files from an external drive or NAS and sending them.
+
+Every machine is installed the same way and can both send and receive:
+
+- **Sending**: the web page (`app/transfer_ui.py`, standard-library Python only) runs on every machine.
+- **Receiving**: SSH, bbcp and a writable folder (`/srv/incoming` by default) are set up on every machine.
+- The page's *Receiver* chip chooses which other machine it sends to, so no machine is tied to one peer.
+
+## Install
+
+On each machine, as a normal admin user:
+
+```bash
+git clone https://github.com/<you>/bbcp_transfer_ui.git && cd bbcp_transfer_ui
+sudo ./install.sh
+```
+
+Then, from each machine, set up key login to the other one (needed in each direction you send):
+
+```bash
+ssh-copy-id ustv@<other-machine-ip>
+```
+
+Log out and back in once (drive-mount group). Open `http://<machine-ip>:8080`, click the **Receiver** chip, and enter the
+other machine's IP and folder. The install prints a generated page password (stored in `/etc/transfer-ui.env`,
+mode 600); any user name works. Add `--receiver user@ip` to preset the receiver.
+
+`./install.sh --help` lists options (`--dry-run` shows what it would do; `sender` or `receiver` limits a machine to one role).
+It is safe to run again.
+
+## Things to know
+
+- **Use IP addresses.** The page runs bbcp with `-n -j`, so it connects to the receiver exactly as typed and needs no DNS or `/etc/hosts` edits.
+- **Source files for bbcp by hand:** give `./file` or a full path, never a bare `file` (the 2020 build crashes at exit otherwise).
+- **Direct 10G link next to a 1G LAN:** put the 10G ports on their own subnet (for example 10.1.1.0/24, no gateway).
+- **Ports on the receiver:** TCP 22 and 5031 from the sender only. Do not forward Cockpit (9090) or the page (8080).
+- **NAS shares:** mount with CIFS in `/etc/fstab` under `/mnt` (no `x-systemd.automount`), for example
+  `//nas/share /mnt/nas cifs credentials=/root/.nas-creds,vers=3.1.1,uid=1000,gid=1000,_netdev,nofail 0 0`.
+- **Speeds:** the page's *Tests* tab measures link speed, iperf3, source-drive read and receiver write.
+- **Changing the receiver:** click the destination chip on the page. It tests the connection and folder first.
+- bbcp is old (last upstream commit 2020). The page checks size and sha256 when bbcp exits with an error after copying.
+  `--tool rclone --jobs 6` is the fallback (install with `--with-rclone`; untested at 3 Gbps).
+
+## Layout
+
+```
+install.sh                      installer
+app/transfer_ui.py              the web page
+config/99-transfer.conf         TCP tuning (BBR, 64 MB buffers)
+config/50-udisks-transfer.rules lets the plugdev group mount drives headless
+config/transfer-ui.service.in   systemd unit template
+```

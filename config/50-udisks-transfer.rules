@@ -1,0 +1,6 @@
+// Lets members of "plugdev" mount and eject drives with udisks without a desktop login
+polkit.addRule(function(action, subject) {
+  if (action.id.indexOf("org.freedesktop.udisks2.") == 0 && subject.isInGroup("plugdev")) {
+    return polkit.Result.YES;
+  }
+});
