@@ -49,6 +49,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   (skip the check) and checks free space itself with `df` on the receiver before each file.
 - `-r` is recursive (not a rate limit; `-x` is). `-P` prints about once a second despite the help text.
   Data port defaults to 5031; all streams use that one port. Progress line: `bbcp: 261209 16:33:58  6% done; 20.1 MB/s`.
+- bbcp forks copies of itself (and ssh): SIGTERM to the first process alone leaves the others sending to the end.
+  The page starts each transfer in its own process group and Cancel signals the group (SIGKILL after 5 s).
 - Dates: after the final rename the page sets the source's modified time (`touch`) and, on SMB receivers only,
   its creation time (`user.cifs.creationtime` xattr; source btime via `stat -c %.9W`). Must be after the rename:
   renaming on the Synology share reset mtime. ext4/exFAT receivers can't take a creation time. Verified 2026-12-11.

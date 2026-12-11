@@ -63,6 +63,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -820,8 +821,22 @@ def progress(it, pct):
         it["pct"], it["speed"] = pct, speed
 
 
+def stop_tool(proc):
+    """Stop a running transfer: the whole process group, because bbcp forks copies of itself (and ssh)
+    that keep sending if only the first one is signalled. SIGKILL after 5 s if anything is left."""
+    def sig(s):
+        try:
+            os.killpg(proc.pid, s)
+        except (ProcessLookupError, PermissionError):
+            pass
+    sig(signal.SIGTERM)
+    threading.Timer(5, sig, (signal.SIGKILL,)).start()
+
+
 def run_tool(it, cmd):
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    # Own process group (start_new_session), so Cancel can stop bbcp and everything it started.
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+                            start_new_session=True)
     it["_proc"] = proc
     tail, buf = [], b""
     while True:
@@ -1132,6 +1147,13 @@ def api_action(action, body):
                 log.warning("could not save settings to %s.settings", CFG.state)
         elif action == "clear":
             ITEMS[:] = [i for i in ITEMS if i["status"] not in ("done", "cancelled")]
+        elif action == "remove":
+            it = find_item(body.get("id"))
+            if not it:
+                raise KeyError("no such item")
+            if it["status"] not in ("cancelled", "failed", "done"):
+                raise ValueError("cancel it first")
+            ITEMS.remove(it)
         elif action in ("cancel", "retry"):
             it = find_item(body.get("id"))
             if not it:
@@ -1143,7 +1165,7 @@ def api_action(action, body):
                     it["_cancel"] = True
                     proc = it.get("_proc")
                     if proc:
-                        proc.terminate()
+                        stop_tool(proc)
             elif it["status"] in ("failed", "cancelled"):
                 it.update(status="queued", error="", pct=0, speed=0, _cancel=False)
         elif action == "retry_failed":
@@ -1248,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/share_"):
                 return self._send(200, api_shares(path[len("/api/share_"):], body))
             if path.startswith("/api/") and path[5:] in (
-                    "pause", "resume", "settings", "clear", "cancel", "retry", "retry_failed"):
+                    "pause", "resume", "settings", "clear", "cancel", "retry", "retry_failed", "remove"):
                 return self._send(200, api_action(path[5:], body))
             return self._send(404, {"error": "not found"})
         except PermissionError as e:
@@ -1550,7 +1572,7 @@ function render(s){paused=s.paused;const h=s.health;
  for(const[id,k]of[['streams','streams'],['jobs','jobs']]){const i=$('#'+id);if(document.activeElement!==i)i.value=s[k]}
  const box=$('#items');if(!s.items.length){box.replaceChildren(el('div',{class:'empty'},'Nothing queued yet. Choose files and press Send.'));return}
  box.replaceChildren(...s.items.map(i=>{const bar=el('div',{class:'barfg'});bar.style.width=(i.status==='done'?100:(i.pct||0))+'%';
-  const acts=[];if(i.status==='failed'||i.status==='cancelled')acts.push(el('button',{onclick:()=>act('retry',i.id)},'Retry'));
+  const acts=[];if(i.status==='failed'||i.status==='cancelled')acts.push(el('button',{onclick:()=>act('retry',i.id)},'Retry'),el('button',{title:'Take it off the list',onclick:()=>act('remove',i.id)},'Remove'));
   if(i.status==='queued'||i.status==='sending')acts.push(el('button',{onclick:()=>act('cancel',i.id)},'Cancel'));
   const info=i.status==='sending'?((i.pct||0)+'%'+(i.speed?' · '+fr(i.speed):'')):i.status==='verifying'?'verifying…':'';
   return el('div',{class:'it'},el('div',{class:'top'},el('span',{class:'nm',title:i.src},(i.subfolder?i.subfolder+'/':'')+i.rel),el('span',{class:'meta',style:'color:var(--mut);font-size:13px'},fb(i.size)),info?el('span',{class:'meta',style:'font-size:13px'},info):null,el('span',{class:'st '+i.status},i.status),acts),
