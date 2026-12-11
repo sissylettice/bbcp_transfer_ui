@@ -38,8 +38,12 @@ It is safe to run again.
 - **Source files for bbcp by hand:** give `./file` or a full path, never a bare `file` (the 2020 build crashes at exit otherwise).
 - **Direct 10G link next to a 1G LAN:** put the 10G ports on their own subnet (for example 10.1.1.0/24, no gateway).
 - **Ports on the receiver:** TCP 22 and 5031 from the sender only. Do not forward Cockpit (9090) or the page (8080).
-- **NAS shares:** mount with CIFS in `/etc/fstab` under `/mnt` (no `x-systemd.automount`), for example
-  `//nas/share /mnt/nas cifs credentials=/root/.nas-creds,vers=3.1.1,uid=1000,gid=1000,_netdev,nofail 0 0`.
+- **NAS shares:** on the page, *Choose files* > *Network shares* > *Add network share* mounts an SMB share at
+  `/mnt/<name>` on that machine and mounts it again after a restart. It works through a small root helper
+  (`/usr/local/sbin/transfer-netmount`) that the page user may run with sudo; logins are kept in
+  `/etc/transfer-ui/smb/` (root only). To receive into a NAS, add the share on the receiving machine's page and set
+  the Receiver folder to `/mnt/<name>`. Use the NAS's IP address. Don't use shares opened in the Files app
+  (`/run/user/.../gvfs/...`): bbcp can't write to them.
 - **Speeds:** the page's *Tests* tab measures link speed, iperf3, source-drive read and receiver write.
 - **Changing the receiver:** click the destination chip on the page. It tests the connection and folder first.
 - bbcp is old (last upstream commit 2020). The page checks size and sha256 when bbcp exits with an error after copying.
@@ -50,6 +54,7 @@ It is safe to run again.
 ```
 install.sh                      installer
 app/transfer_ui.py              the web page
+app/transfer_netmount.py        root helper that mounts NAS shares for the page
 config/99-transfer.conf         TCP tuning (BBR, 64 MB buffers)
 config/50-udisks-transfer.rules lets the plugdev group mount drives headless
 config/transfer-ui.service.in   systemd unit template

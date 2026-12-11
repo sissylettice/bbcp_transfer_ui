@@ -33,6 +33,11 @@ Plugging in drives on a headless server
   Mounted drives appear under /media/<user>/ or /run/media/<user>/ and are picked up
   automatically. NAS shares mounted under /mnt show up as well.
 
+Network shares (NAS)
+  "Add network share" mounts an SMB share at /mnt/<name> on this machine through the
+  root helper /usr/local/sbin/transfer-netmount (app/transfer_netmount.py), which this
+  user may run with sudo (/etc/sudoers.d/transfer-netmount, written by install.sh).
+
 Choosing the transfer program
   --tool bbcp (default) uses many TCP streams per file. --tool rclone sends each file
   over one SFTP connection (rclone must be installed on the sender; the receiver only
@@ -78,6 +83,8 @@ SORT_ACTIVE = ("sending", "verifying")
 
 log = logging.getLogger("ui")
 LOCK = threading.RLock()
+STARTED = time.time()
+RESTART_EXIT = 75               # nonzero on purpose: the unit has Restart=on-failure
 ITEMS = []                      # queue, in order
 HEALTH = {"ok": None, "free": None, "checked": 0}
 MADE_DIRS = set()
@@ -252,6 +259,15 @@ def remote_size(path):
         return None
 
 
+def remote_free(path):
+    """Free bytes on the receiver's filesystem holding <path>, from df (None if unknown)."""
+    r = ssh("df -Pk " + shlex.quote(path) + " | tail -1", timeout=20)
+    try:
+        return int(r.stdout.split()[3]) * 1024 if r.returncode == 0 else None
+    except (IndexError, ValueError):
+        return None
+
+
 # ------------------------------------------------------------------ speed tests
 TEST_LOCK = threading.Lock()
 DD_RE = re.compile(r"(\d+) bytes.*? copied, ([\d.]+) s")
@@ -397,14 +413,51 @@ def api_test(body):
 HOST_RE = re.compile(r"^([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def api_dest(body):
-    """Change the receiver (user@ip) and/or folder from the page, after testing it."""
-    host = str(body.get("host", "")).strip()
-    folder = str(body.get("folder", "")).strip().rstrip("/") or "/"
+def norm_host(host):
+    host = str(host or "").strip()
     if "@" not in host and host and CFG.ssh_user:
         host = CFG.ssh_user + "@" + host
     if not HOST_RE.match(host):
         raise ValueError("receiver must look like user@192.168.1.20 (letters, digits, . _ - only)")
+    return host
+
+
+def _unhex(s):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def remote_shares(host):
+    """Network shares mounted on the receiver (CIFS/NFS), offered as destination folders.
+    Shares opened in the Files app (gvfs) are listed separately: bbcp cannot write to them."""
+    host = norm_host(host)
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host,
+                            "findmnt -rnb -t cifs,smb3,nfs,nfs4 -o TARGET,SOURCE,FSTYPE,AVAIL; echo ---; "
+                            "ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true"],
+                           capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise ValueError("timed out connecting to " + host)
+    if r.returncode != 0:
+        raise ValueError((r.stderr.strip() or "cannot reach receiver")[-300:])
+    mounts, _, gv = r.stdout.partition("---")
+    shares = []
+    for line in mounts.splitlines():
+        p = line.split()
+        if len(p) < 3:
+            continue
+        try:
+            free = int(p[3]) if len(p) > 3 else None
+        except ValueError:
+            free = None
+        shares.append({"path": _unhex(p[0]), "source": _unhex(p[1]), "fstype": p[2], "free": free})
+    gvfs = [ln.rstrip("/") for ln in gv.splitlines() if ln.strip()]
+    return {"host": host, "shares": shares, "gvfs": gvfs}
+
+
+def api_dest(body):
+    """Change the receiver (user@ip) and/or folder from the page, after testing it."""
+    host = norm_host(body.get("host", ""))
+    folder = str(body.get("folder", "")).strip().rstrip("/") or "/"
     if not folder.startswith("/") or any(c in folder for c in "\n\r\0"):
         raise ValueError("folder must be a full path starting with /")
     with LOCK:
@@ -438,7 +491,11 @@ def api_dest(body):
         free = None
     HEALTH.update(ok=True, free=free, checked=time.time())
     log.info("destination changed to %s", CFG.dest)
-    return {"ok": True, "dest": CFG.dest, "host": host, "folder": folder}
+    try:
+        found = remote_shares(host)
+    except ValueError:
+        found = None
+    return {"ok": True, "dest": CFG.dest, "host": host, "folder": folder, "found": found}
 
 
 def health_loop():
@@ -542,6 +599,87 @@ def api_eject(dev):
     except ValueError:
         pass
     return {"ok": True, "message": "Safe to unplug"}
+
+
+# ------------------------------------------------- network shares (NAS, via root helper)
+NETMOUNT = "/usr/local/sbin/transfer-netmount"
+NETMOUNT_MARK = "# managed by transfer-ui (transfer-netmount)"
+SHARE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_]{0,39}$")
+
+
+def list_shares():
+    """Network shares added from the page (systemd mount units written by the helper)."""
+    mounted = {mp for mp, _ in detect_mounts()}
+    out = []
+    try:
+        names = sorted(n for n in os.listdir("/etc/systemd/system") if n.startswith("mnt-") and n.endswith(".mount"))
+    except OSError:
+        names = []
+    for n in names:
+        try:
+            with open(os.path.join("/etc/systemd/system", n)) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        if not lines or lines[0] != NETMOUNT_MARK:
+            continue
+        kv = dict(ln.split("=", 1) for ln in lines if "=" in ln and not ln.startswith("#"))
+        where = kv.get("Where", "")
+        out.append({"name": where.rpartition("/")[2], "what": kv.get("What", ""), "path": where,
+                    "mounted": os.path.realpath(where) in mounted})
+    return out
+
+
+def netmount(args, payload=None, timeout=120):
+    try:
+        r = subprocess.run(["/usr/bin/sudo", "-n", NETMOUNT, *args], capture_output=True, text=True,
+                           input=json.dumps(payload) if payload is not None else "", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError("timed out (is the server reachable?)")
+    try:
+        out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+    except ValueError:
+        out = {}
+    if r.returncode != 0:
+        msg = out.get("error") or r.stderr.strip()
+        if not out.get("error") and ("password" in msg or "not allowed" in msg or "command not found" in msg
+                                     or not os.path.exists(NETMOUNT)):
+            msg = "mounting network shares is not set up on this machine (run install.sh again)"
+        raise ValueError(msg or "failed")
+    return out
+
+
+def busy_under(path):
+    with LOCK:
+        return any(i["status"] in SORT_ACTIVE + ("queued",) and
+                   (i["src"] == path or i["src"].startswith(path.rstrip("/") + "/")) for i in ITEMS)
+
+
+def api_shares(action, body):
+    if action == "add":
+        payload = {k: str(body.get(k, "")) for k in
+                   ("server", "share", "name", "username", "password", "domain", "vers")}
+        res = netmount(["add"], payload)
+        where, note = res.get("path", ""), ""
+        try:  # the share is mounted; can this user (who runs bbcp) actually write there?
+            probe = os.path.join(where, f".transfer_write_test.{os.getpid()}")
+            open(probe, "w").close()
+            os.unlink(probe)
+        except OSError as e:
+            note = f" (mounted, but this machine's user cannot write there: {e.strerror}; " \
+                   "check the NAS account's permissions on the share)"
+        log.info("network share %s mounted at %s", res.get("what"), where)
+        return {"ok": True, "path": where, "message": f"Mounted at {where}{note}"}
+    name = str(body.get("name", ""))
+    if not SHARE_NAME_RE.match(name):
+        raise ValueError("bad share name")
+    if action in ("unmount", "remove") and busy_under(f"/mnt/{name}"):
+        raise ValueError("files from this share are still queued or sending")
+    if action not in ("mount", "unmount", "remove"):
+        raise ValueError("unknown action")
+    netmount([action, name])
+    log.info("network share %s: %s", name, action)
+    return {"ok": True, "message": {"mount": "Mounted", "unmount": "Unmounted", "remove": "Removed"}[action]}
 
 
 # ------------------------------------------------------------------ queue state
@@ -666,8 +804,10 @@ def build_cmd(src, tmp):
         remote = ":sftp," + ",".join(opts) + ":" + tmp
         return (["rclone", "copyto", src, remote, "--sftp-concurrency", "64", "--sftp-chunk-size", "255k",
                  "-v", "--stats", "2s", "--stats-one-line"] + shlex.split(CFG.rclone_extra))
-    # -n -j: connect to the receiver address exactly as typed, never to a hostname it reports
-    cmd = ["bbcp", "-f", "-n", "-j", "-s", str(CFG.streams), "-w", CFG.window, "-P", "2"]
+    # -n -j: connect to the receiver address exactly as typed, never to a hostname it reports.
+    # -F: skip bbcp's own free-space check. It always fails on network shares (CIFS/SMB report
+    # zero inodes and bbcp then demands f_favail > 0); transfer() checks free space with df instead.
+    cmd = ["bbcp", "-f", "-F", "-n", "-j", "-s", str(CFG.streams), "-w", CFG.window, "-P", "2"]
     if CFG.checksum:
         cmd += ["-E", "md5="]
     return cmd + shlex.split(CFG.bbcp_extra) + [src, f"{CFG.host}:{tmp}"]
@@ -711,6 +851,10 @@ def transfer(it):
     err = ensure_remote_dir(inc)
     if err:
         return fail(it, f"cannot create remote folder: {err}")
+    free = remote_free(inc)
+    if free is not None and free < it["size"]:
+        return fail(it, f"not enough space on receiver ({free / 1e9:.1f} GB free, "
+                        f"file is {it['size'] / 1e9:.1f} GB)")
     tmp = f"{inc}/{it['id']}.part"
     last_err = ""
     for attempt in range(1, CFG.retries + 1):
@@ -807,8 +951,23 @@ def api_status():
         pub = lambda l: [{k: v for k, v in i.items() if not k.startswith("_")} for i in l]  # noqa: E731
         return {"paused": CFG.paused, "streams": CFG.streams, "jobs": CFG.jobs, "counts": counts,
                 "speed": speed, "done_bytes": done_bytes, "total_bytes": total_bytes,
-                "health": HEALTH, "dest": CFG.dest, "host": CFG.host, "folder": CFG.remote_root,
+                "health": HEALTH, "started": STARTED, "dest": CFG.dest, "host": CFG.host, "folder": CFG.remote_root,
                 "items": pub(active) + pub(failed) + pub(queued) + pub(finished)}
+
+
+def api_restart(body):
+    """Restart the page's systemd service (to load an updated transfer_ui.py). The process exits with a
+    nonzero code and systemd (Restart=on-failure) starts it again; files that were sending are queued again."""
+    if not os.environ.get("INVOCATION_ID"):
+        raise ValueError("the page is not running as a systemd service, so it would not come back by itself")
+    with LOCK:
+        active = sum(1 for i in ITEMS if i["status"] in SORT_ACTIVE)
+    if active and not body.get("force"):
+        raise ValueError(f"{active} file(s) are sending")
+    save_state()
+    log.warning("restart requested from the page (%d file(s) were sending)", active)
+    threading.Timer(0.5, lambda: os._exit(RESTART_EXIT)).start()
+    return {"ok": True, "active": active}
 
 
 def api_queue(paths, subfolder, move_src):
@@ -920,6 +1079,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, browse(q.get("path", [""])[0]))
             if u.path == "/api/devices":
                 return self._send(200, {"devices": list_devices()})
+            if u.path == "/api/remote_shares":
+                return self._send(200, remote_shares(q.get("host", [""])[0]))
+            if u.path == "/api/shares":
+                return self._send(200, {"shares": list_shares(), "available": os.path.exists(NETMOUNT)})
             if u.path == "/api/status":
                 return self._send(200, api_status())
             return self._send(404, {"error": "not found"})
@@ -949,12 +1112,16 @@ class Handler(BaseHTTPRequestHandler):
                                                  body.get("move_source", False)))
             if path == "/api/test":
                 return self._send(200, api_test(body))
+            if path == "/api/restart":
+                return self._send(200, api_restart(body))
             if path == "/api/dest":
                 return self._send(200, api_dest(body))
             if path == "/api/mount":
                 return self._send(200, api_mount(str(body.get("dev", ""))))
             if path == "/api/eject":
                 return self._send(200, api_eject(str(body.get("dev", ""))))
+            if path.startswith("/api/share_"):
+                return self._send(200, api_shares(path[len("/api/share_"):], body))
             if path.startswith("/api/") and path[5:] in (
                     "pause", "resume", "settings", "clear", "cancel", "retry", "retry_failed"):
                 return self._send(200, api_action(path[5:], body))
@@ -971,11 +1138,10 @@ class Handler(BaseHTTPRequestHandler):
 # --------------------------------------------------------------------------- page
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
 <title>Send files</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1c1f23;--mut:#6b7280;--line:#e3e6ea;--acc:#2563eb;--ok:#16a34a;--bad:#dc2626;--warn:#d97706}
-@media(prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--mut:#9aa1ab;--line:#2c3038;--acc:#5b8cff;--ok:#34c76b;--bad:#f06a6a;--warn:#f0a53a}}
+:root{color-scheme:dark;--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--mut:#9aa1ab;--line:#2c3038;--acc:#5b8cff;--ok:#34c76b;--bad:#f06a6a;--warn:#f0a53a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;padding-bottom:150px}
 header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 h1{font-size:18px;margin:0 8px 0 0}
@@ -993,7 +1159,7 @@ main{max-width:1000px;margin:0 auto;padding:14px 16px}
 .crumbs{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-bottom:10px}
 .crumbs a{color:var(--acc);cursor:pointer;padding:2px 4px}.crumbs span{color:var(--mut)}
 .tools{display:flex;gap:10px;align-items:center;margin-bottom:10px}
-input[type=text]{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);min-width:0}
+input[type=text],input[type=password],select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);min-width:0}
 .tools input{flex:1}
 .row{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line)}
 .row:last-child{border-bottom:0}.row.head{color:var(--mut);font-size:13px}
@@ -1017,6 +1183,16 @@ input[type=checkbox]{width:18px;height:18px}
 .sum label{font-size:13px;color:var(--mut)}.sum input[type=number]{width:64px;font:inherit;padding:5px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 #toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;z-index:9}
 [hidden]{display:none!important}
+.xhead{display:none}
+@media(min-width:1200px){
+ body{padding-bottom:20px}
+ main{max-width:1760px;display:grid;grid-template-columns:minmax(0,3fr) minmax(420px,2fr);gap:18px;align-items:start}
+ #xfer,#xfer[hidden]{display:block!important;position:sticky;top:64px;max-height:calc(100vh - 80px);overflow:auto}
+ .xhead{display:block;margin:0 0 10px}
+ #tabXfer{display:none}
+ #bar{position:sticky;bottom:10px;margin-top:12px;border:1px solid var(--line);border-radius:12px}
+ #bar .in{max-width:none}
+}
 </style></head><body>
 <header>
  <h1>Send files</h1>
@@ -1031,13 +1207,34 @@ input[type=checkbox]{width:18px;height:18px}
   <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
   <button id="dsave" class="pri">Test and save</button><button id="dclose">Close</button>
  </div>
+ <div id="dshares" style="margin:8px 0 4px"></div>
  <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
 </div>
 <main>
+ <div id="left">
  <section id="choose">
   <div id="crumbs" class="crumbs"></div>
   <div id="tools" class="tools" hidden><input id="filter" type="text" placeholder="Filter this folder"></div>
   <div id="view"></div>
+  <div id="shares" hidden>
+   <h3 style="margin:18px 0 8px;display:flex;align-items:center;gap:10px">Network shares (NAS) <button id="shAddBtn" style="font-size:13px;padding:4px 10px">Add network share</button></h3>
+   <div id="shList"></div>
+   <div id="shForm" class="card" style="padding:12px 16px;margin-top:10px" hidden>
+    <div class="tools" style="flex-wrap:wrap">
+     <input id="shServer" type="text" placeholder="NAS address, e.g. 192.168.102.50" style="flex:1 1 200px">
+     <input id="shShare" type="text" placeholder="Share, e.g. media or media/incoming" style="flex:1 1 200px">
+     <input id="shName" type="text" placeholder="Name on this machine" style="flex:1 1 160px">
+    </div>
+    <div class="tools" style="flex-wrap:wrap">
+     <input id="shUser" type="text" placeholder="NAS user" autocomplete="off" style="flex:1 1 140px">
+     <input id="shPass" type="password" placeholder="NAS password" autocomplete="new-password" style="flex:1 1 140px">
+     <input id="shDomain" type="text" placeholder="Domain (usually blank)" style="flex:1 1 140px">
+     <label style="font-size:13px;color:var(--mut)">SMB <select id="shVers"><option>3.1.1</option><option>3.0</option><option>2.1</option></select></label>
+    </div>
+    <div class="tools"><button id="shSave" class="pri">Mount and save</button><button id="shCancel">Cancel</button><span id="shNote" style="font-size:13px;color:var(--mut)"></span></div>
+    <small style="color:var(--mut)">Mounted on <b>this</b> machine at /mnt/&lt;name&gt; and mounted again after a restart. Use an IP address for the NAS (.local names often fail at boot). To receive into a NAS, add it on the receiving machine's own page, then set the Receiver folder to /mnt/&lt;name&gt;.</small>
+   </div>
+  </div>
  </section>
  <section id="tests" hidden>
   <div class="card" style="padding:14px 16px">
@@ -1052,9 +1249,25 @@ input[type=checkbox]{width:18px;height:18px}
     <button id="tAll" class="pri">Run all</button>
    </div>
    <div id="tout"></div>
+   <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <span class="nm" style="white-space:normal"><b>Transfer page service</b> <span id="started" style="color:var(--mut);font-size:13px"></span><br>
+     <small style="color:var(--mut)">Restart it after updating transfer_ui.py. Takes a few seconds; files that were sending start over.</small></span>
+    <button id="restart">Restart service</button>
+   </div>
   </div>
  </section>
+ <div id="bar" hidden><div class="in">
+ <div><b id="selInfo"></b> <a id="selToggle" style="color:var(--acc);cursor:pointer;font-size:13px">show list</a></div>
+ <div id="selList" hidden></div>
+ <div class="line">
+  <input id="sub" type="text" placeholder="Subfolder on receiver (optional), e.g. Show/Day 1">
+  <label style="font-size:13px"><input id="mv" type="checkbox"> Move sent files to _Sent on the source drive</label>
+  <button id="clearSel">Clear</button><button id="send" class="pri">Send</button>
+ </div>
+</div></div>
+ </div>
  <section id="xfer" hidden>
+  <h3 class="xhead">Transfers</h3>
   <div class="card sum">
    <div id="summary"></div>
    <span style="flex:1"></span>
@@ -1065,33 +1278,36 @@ input[type=checkbox]{width:18px;height:18px}
   <div id="items" class="card"></div>
  </section>
 </main>
-<div id="bar" hidden><div class="in">
- <div><b id="selInfo"></b> <a id="selToggle" style="color:var(--acc);cursor:pointer;font-size:13px">show list</a></div>
- <div id="selList" hidden></div>
- <div class="line">
-  <input id="sub" type="text" placeholder="Subfolder on receiver (optional), e.g. Show/Day 1">
-  <label style="font-size:13px"><input id="mv" type="checkbox"> Move sent files to _Sent on the source drive</label>
-  <button id="clearSel">Clear</button><button id="send" class="pri">Send</button>
- </div>
-</div></div>
 <div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);
 async function api(p,body){const o=body!==undefined?{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify(body)}:{};const r=await fetch(p,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function el(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(k,v===true?'':v)}for(const kid of kids.flat()){if(kid==null)continue;e.append(kid.nodeType?kid:document.createTextNode(kid))}return e}
+function put(node,...kids){node.replaceChildren(...kids.flat().filter(k=>k!=null&&k!==false&&k!==''))}
 function fb(n){const u=['B','KB','MB','GB','TB','PB'];let i=0;while(n>=1000&&i<5){n/=1000;i++}return(i?n.toFixed(n>=100?0:1):Math.round(n))+' '+u[i]}
 function fr(bps){const b=bps*8;if(b>=1e9)return(b/1e9).toFixed(2)+' Gbps';if(b>=1e6)return(b/1e6).toFixed(0)+' Mbps';return(b/1e3).toFixed(0)+' kbps'}
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3500)}
 const sel=new Map();let cur='',entries=[];
 
-function showTab(n){$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
+const WIDE=matchMedia('(min-width:1200px)');
+WIDE.addEventListener('change',()=>{if(WIDE.matches&&!$('#xfer').hidden)showTab('choose')});
+function showTab(n){if(WIDE.matches&&n==='xfer')n='choose';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
 $('#tabTests').onclick=()=>{if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
  try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
 for(const k of['link','net','read','write'])$('#t'+k[0].toUpperCase()+k.slice(1)).onclick=async()=>{const b=event.target;b.disabled=true;await runTest(k,false);b.disabled=false};
 $('#tAll').onclick=async()=>{const b=$('#tAll');b.disabled=true;$('#tout').innerHTML='';for(const k of['link','net','read','write'])await runTest(k,true);b.disabled=false};
-$('#tabChoose').onclick=()=>showTab('choose');$('#tabXfer').onclick=()=>showTab('xfer');
+$('#tabChoose').onclick=()=>showTab('choose');
+let startedAt=null;
+$('#restart').onclick=async()=>{const b=$('#restart');const c=(lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0;
+ if(!confirm(c?c+' file(s) are sending right now. They will start over after the restart. Restart anyway?':'Restart the transfer page service now?'))return;
+ b.disabled=true;const before=startedAt;
+ try{await api('/api/restart',{force:c>0});$('#started').textContent='· restarting…';
+  const t0=Date.now();const wait=async()=>{try{const s=await api('/api/status');if(s.started!==before){location.reload();return}}catch(e){}
+   if(Date.now()-t0>60000){$('#started').textContent='· did not come back within a minute; check: journalctl -u transfer-ui';b.disabled=false;return}setTimeout(wait,1000)};
+  setTimeout(wait,1500)}
+ catch(e){toast(e.message);b.disabled=false}};$('#tabXfer').onclick=()=>showTab('xfer');
 
 async function loadRoots(quiet){cur='';entries=[];$('#tools').hidden=true;$('#crumbs').replaceChildren(el('b',{},'Drives and network shares'));
  const v=$('#view');if(!quiet)v.replaceChildren(el('div',{class:'empty'},'Loading…'));
@@ -1099,17 +1315,37 @@ async function loadRoots(quiet){cur='';entries=[];$('#tools').hidden=true;$('#cr
  const byMp={};for(const x of d.devices)if(x.mountpoint)byMp[x.mountpoint]=x;
  const un=d.devices.filter(x=>!x.mountpoint);
  const tiles=j.roots.map(r=>{const dv=byMp[r.path];return el('div',{class:'card tile',onclick:()=>browse(r.path)},el('b',{},r.name),el('small',{},r.kind+' · '+fb(r.free)+' free of '+fb(r.total)),el('div',{},el('small',{},r.path)),dv?el('button',{style:'margin-top:8px',onclick:ev=>{ev.stopPropagation();eject(dv.dev)}},'Eject'):null)});
- v.replaceChildren(
+ put(v,
   tiles.length?el('div',{class:'tiles'},tiles):el('div',{class:'card empty'},'No mounted drives or shares yet. Plug in a drive and mount it below, or mount a NAS share on this machine (under /mnt), or start the app with --roots.'),
   un.length?el('h3',{style:'margin:18px 0 8px'},'Plugged in, not mounted'):null,
   un.length?el('div',{class:'card'},un.map(x=>el('div',{class:'row'},el('span',{class:'nm'},'🔌 '+x.label+' · '+x.fstype),el('span',{class:'meta'},fb(x.size)),el('button',{class:'pri',onclick:()=>mountDev(x.dev)},'Mount')))):null)}
- catch(e){if(!quiet)v.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}}
+ catch(e){if(!quiet)v.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}
+ loadShares()}
+async function loadShares(){$('#shares').hidden=cur!=='';if(cur!=='')return;
+ try{const j=await api('/api/shares');const L=$('#shList');
+  if(!j.available){$('#shAddBtn').hidden=true;L.replaceChildren(el('div',{class:'card empty'},'Mounting network shares from this page is not set up on this machine. Run install.sh again.'));return}
+  $('#shAddBtn').hidden=false;
+  L.replaceChildren(j.shares.length?el('div',{class:'card'},j.shares.map(s=>el('div',{class:'row'},
+   el('span',{class:'nm'},'🗄 '+s.name+' · '+s.what+' → '+s.path),
+   el('span',{class:'meta',style:'color:var(--'+(s.mounted?'ok':'bad')+')'},s.mounted?'mounted':'not mounted'),
+   s.mounted?el('button',{onclick:()=>shareAct('unmount',s.name)},'Unmount'):el('button',{class:'pri',onclick:()=>shareAct('mount',s.name)},'Mount'),
+   el('button',{onclick:()=>{if(confirm('Remove '+s.name+'? It is unmounted and forgotten on this machine (files on the NAS are not touched).'))shareAct('remove',s.name)}},'Remove')))):'')}
+ catch(e){}}
+async function shareAct(action,name){try{toast(action==='mount'?'Mounting…':'Working…');const j=await api('/api/share_'+action,{name});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
+$('#shAddBtn').onclick=()=>{$('#shForm').hidden=!$('#shForm').hidden};
+$('#shCancel').onclick=()=>{$('#shForm').hidden=true;$('#shPass').value=''};
+$('#shShare').oninput=()=>{if(!$('#shName').dataset.touched)$('#shName').value=$('#shShare').value.split('/').filter(Boolean).pop()?.toLowerCase().replace(/[^a-z0-9_]/g,'_')||''};
+$('#shName').oninput=()=>{$('#shName').dataset.touched=1};
+$('#shSave').onclick=async()=>{const b=$('#shSave');b.disabled=true;$('#shNote').style.color='';$('#shNote').textContent='Mounting…';
+ try{const j=await api('/api/share_add',{server:$('#shServer').value,share:$('#shShare').value,name:$('#shName').value,username:$('#shUser').value,password:$('#shPass').value,domain:$('#shDomain').value,vers:$('#shVers').value});
+  $('#shNote').textContent='';$('#shPass').value='';$('#shForm').hidden=true;delete $('#shName').dataset.touched;for(const id of['shServer','shShare','shName','shUser','shDomain'])$('#'+id).value='';toast(j.message);loadRoots(true)}
+ catch(e){$('#shNote').textContent='Not mounted: '+e.message;$('#shNote').style.color='var(--bad)'}b.disabled=false};
 async function mountDev(dev){try{toast('Mounting…');await api('/api/mount',{dev});toast('Mounted');loadRoots(true)}catch(e){toast(e.message)}}
 async function eject(dev){try{toast('Unmounting…');const j=await api('/api/eject',{dev});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 setInterval(()=>{if(cur===''&&!$('#choose').hidden)loadRoots(true)},4000);
 
 async function browse(path){if(!path)return loadRoots();
- try{const j=await api('/api/browse?path='+encodeURIComponent(path));cur=j.path;entries=j.entries;$('#filter').value='';$('#tools').hidden=false;
+ try{const j=await api('/api/browse?path='+encodeURIComponent(path));cur=j.path;entries=j.entries;$('#filter').value='';$('#tools').hidden=false;$('#shares').hidden=true;
  $('#crumbs').replaceChildren(...j.crumbs.flatMap((c,i)=>[i?el('span',{},'›'):null,el('a',{onclick:()=>browse(c.path)},c.name)]).filter(Boolean));
  renderList(j.truncated)}catch(e){toast(e.message)}}
 
@@ -1135,14 +1371,25 @@ $('#clearSel').onclick=()=>{sel.clear();renderList(false);updateBar()};
 $('#send').onclick=async()=>{const b=$('#send');b.disabled=true;try{const j=await api('/api/queue',{paths:[...sel.keys()],subfolder:$('#sub').value,move_source:$('#mv').checked});
  toast('Queued '+j.added+' file'+(j.added===1?'':'s')+' ('+fb(j.bytes)+')'+(j.skipped?' · '+j.skipped+' already queued':''));sel.clear();renderList(false);updateBar();showTab('xfer')}catch(e){toast(e.message)}b.disabled=false};
 
-let paused=false;
-async function poll(){try{const s=await api('/api/status');render(s)}catch(e){}}
+let paused=false,lastStatus=null;
+async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
-$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden};
+$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden&&$('#dhost').value.trim())findShares()};
+function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
+ const cur=$('#dfolder').value.trim().replace(/\/+$/,'');
+ const btns=f.shares.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');return el('button',{class:on?'pri':'',style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:s.source+' ('+s.fstype+')',
+  onclick:()=>{$('#dfolder').value=s.path;$('#dsave').click()}},'🗄 '+s.path+(s.free!=null?' · '+fb(s.free)+' free':''))});
+ put(box,
+  el('div',{style:'font-size:13px;color:var(--mut);margin-bottom:6px'},f.shares.length?'Network shares mounted on '+f.host+' (click to use; add a subfolder after it if you like):':'No network shares are mounted on '+f.host+'. Add one on that machine\'s own page (Choose files > Network shares).'),
+  btns.length?el('div',{},btns):null,
+  f.gvfs.length?el('div',{class:'note'},'Opened in the Files app on '+f.host+', which bbcp cannot write to: '+f.gvfs.map(p=>p.split('/').pop()).join(', ')+'. Mount it from that machine\'s page instead.'):null)}
+let findSeq=0;
+async function findShares(){const id=++findSeq;try{const f=await api('/api/remote_shares?host='+encodeURIComponent($('#dhost').value.trim()));if(id===findSeq)showShares(f)}catch(e){if(id===findSeq)$('#dshares').replaceChildren()}}
+$('#dhost').onchange=()=>{if($('#dhost').value.trim())findShares()};
 $('#dclose').onclick=()=>{$('#destbox').hidden=true};
-$('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Testing…';try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Saved: '+j.dest;toast('Destination set');poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message}b.disabled=false};
+$('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Testing…';try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Saved: '+j.dest;toast('Destination set');showShares(j.found);poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message}b.disabled=false};
 function render(s){paused=s.paused;const h=s.health;const n=$('#nyc');
- if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host)$('#destbox').hidden=false}
+ if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host)$('#destbox').hidden=false;else if(!$('#destbox').hidden)findShares()}
  if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent=s.dest+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.textContent=s.dest?s.dest+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}
  const c=s.counts;const active=(c.sending||0)+(c.verifying||0),q=c.queued||0,fl=c.failed||0;
  const sp=$('#speed');if(active){sp.hidden=false;sp.textContent=fr(s.speed)}else sp.hidden=true;
@@ -1150,7 +1397,7 @@ function render(s){paused=s.paused;const h=s.health;const n=$('#nyc');
  $('#summary').textContent=(s.paused?'Paused · ':'')+active+' sending · '+q+' queued · '+(c.done||0)+' done'+(fl?' · '+fl+' failed':'')+' · '+fb(s.done_bytes)+' of '+fb(s.total_bytes);
  $('#pause').textContent=s.paused?'Resume':'Pause';
  for(const[id,k]of[['streams','streams'],['jobs','jobs']]){const i=$('#'+id);if(document.activeElement!==i)i.value=s[k]}
- const box=$('#items');if(!s.items.length){box.replaceChildren(el('div',{class:'empty'},'Nothing queued yet. Pick files on the first tab.'));return}
+ const box=$('#items');if(!s.items.length){box.replaceChildren(el('div',{class:'empty'},'Nothing queued yet. Choose files and press Send.'));return}
  box.replaceChildren(...s.items.map(i=>{const bar=el('div',{class:'barfg'});bar.style.width=(i.status==='done'?100:(i.pct||0))+'%';
   const acts=[];if(i.status==='failed'||i.status==='cancelled')acts.push(el('button',{onclick:()=>act('retry',i.id)},'Retry'));
   if(i.status==='queued'||i.status==='sending')acts.push(el('button',{onclick:()=>act('cancel',i.id)},'Cancel'));

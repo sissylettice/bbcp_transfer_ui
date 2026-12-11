@@ -129,6 +129,18 @@ if [ "$IS_SENDER" = 1 ]; then
   run usermod -aG plugdev "$ADMIN_USER"
   run install -m 644 "$HERE/config/50-udisks-transfer.rules" /etc/polkit-1/rules.d/50-udisks-transfer.rules
 
+  say "Sender: network shares from the page (root helper, allowed through sudo)"
+  run install -m 755 -o root -g root "$HERE/app/transfer_netmount.py" /usr/local/sbin/transfer-netmount
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "   [dry-run] would write /etc/sudoers.d/transfer-netmount ($ADMIN_USER may run only that helper as root)"
+  else
+    SUDOERS_TMP="$(mktemp)"
+    printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/transfer-netmount\n' "$ADMIN_USER" > "$SUDOERS_TMP"
+    visudo -cqf "$SUDOERS_TMP" || die "sudoers rule failed validation"
+    install -m 440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/transfer-netmount
+    rm -f "$SUDOERS_TMP"
+  fi
+
   say "Sender: transfer page"
   run install -d -o "$ADMIN_USER" /opt/transfer
   run install -m 755 -o "$ADMIN_USER" "$HERE/app/transfer_ui.py" /opt/transfer/transfer_ui.py
@@ -189,4 +201,4 @@ if [ "$IS_RECEIVER" = 1 ]; then
   echo
   echo "On the receiver: allow SSH (22) and bbcp (5031) through the firewall from the sender only."
 fi
-echo "Mount NAS shares with the README's fstab line; test speeds from the page's Tests tab."
+echo "Mount NAS shares from the page (Choose files > Network shares); test speeds from the page's Tests tab."
