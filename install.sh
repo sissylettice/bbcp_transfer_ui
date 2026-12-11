@@ -195,10 +195,10 @@ if [ "$IS_SENDER" = 1 ]; then
   echo "Next steps on this sender:"
   echo "  1. Log out and back in once (drive-mount group)."
   echo "  2. Let it log in to the other machine without a password:  ssh-copy-id <user>@<other-machine-ip>"
-  echo "  3. Open the page, click the Receiver chip, enter the other machine's IP and folder ($FOLDER)."
+  echo "  3. Open the page, click the Receiver status (top of the transfers side), enter the other machine's IP and folder ($FOLDER)."
 fi
 if [ "$IS_RECEIVER" = 1 ]; then
   echo
   echo "On the receiver: allow SSH (22) and bbcp (5031) through the firewall from the sender only."
 fi
-echo "Mount NAS shares from the page (Choose files > Network shares); test speeds from the page's Tests tab."
+echo "Mount NAS shares from the page (Network shares, under the drive list); test speeds and change settings under Setup."

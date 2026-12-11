@@ -8,7 +8,7 @@ Every machine is installed the same way and can both send and receive:
 
 - **Sending**: the web page (`app/transfer_ui.py`, standard-library Python only) runs on every machine.
 - **Receiving**: SSH, bbcp and a writable folder (`/srv/incoming` by default) are set up on every machine.
-- The page's *Receiver* chip chooses which other machine it sends to, so no machine is tied to one peer.
+- The page's *Receiver* status chooses which other machine it sends to, so no machine is tied to one peer.
 
 ## Install
 
@@ -25,7 +25,7 @@ Then, from each machine, set up key login to the other one (needed in each direc
 ssh-copy-id ustv@<other-machine-ip>
 ```
 
-Log out and back in once (drive-mount group). Open `http://<machine-ip>:8080`, click the **Receiver** chip, and enter the
+Log out and back in once (drive-mount group). Open `http://<machine-ip>:8080`, click the **Receiver** status, and enter the
 other machine's IP and folder. The install prints a generated page password (stored in `/etc/transfer-ui.env`,
 mode 600); any user name works. Add `--receiver user@ip` to preset the receiver.
 
@@ -44,8 +44,10 @@ It is safe to run again.
   `/etc/transfer-ui/smb/` (root only). To receive into a NAS, add the share on the receiving machine's page and set
   the Receiver folder to `/mnt/<name>`. Use the NAS's IP address. Don't use shares opened in the Files app
   (`/run/user/.../gvfs/...`): bbcp can't write to them.
-- **Speeds:** the page's *Tests* tab measures link speed, iperf3, source-drive read and receiver write.
-- **Changing the receiver:** click the destination chip on the page. It tests the connection and folder first.
+- **Speeds and settings:** the page's *Setup* panel measures link speed, iperf3, source-drive read and receiver write,
+  sets streams per file and files at once (saved), and restarts the page's service after an update.
+- **Changing the receiver:** click the Receiver status on the page. It tests the connection and folder first, and lists
+  the network shares mounted on that machine as one-click folders.
 - bbcp is old (last upstream commit 2020). The page checks size and sha256 when bbcp exits with an error after copying.
   `--tool rclone --jobs 6` is the fallback (install with `--with-rclone`; untested at 3 Gbps).
 

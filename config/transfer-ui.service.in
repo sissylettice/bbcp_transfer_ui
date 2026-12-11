@@ -8,6 +8,7 @@ User=@USER@
 WorkingDirectory=/opt/transfer
 EnvironmentFile=-/etc/transfer-ui.env
 ExecStart=/usr/bin/python3 /opt/transfer/transfer_ui.py @DEST@--streams @STREAMS@ --jobs @JOBS@ @EXTRA@
+# Keep on-failure: the page's "Restart service" button exits with code 75 and relies on this.
 Restart=on-failure
 
 [Install]

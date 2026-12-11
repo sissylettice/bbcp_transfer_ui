@@ -8,13 +8,13 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 
 - `app/transfer_ui.py`: standard-library-only web page (port 8080) run by systemd as the admin user. Pick files from
   drives/NAS, queue, send with bbcp (or rclone), optional move-to-`_Sent` on source and destination subfolder.
-  Tabs: Choose files, Transfers, Tests (link, iperf3, source read, receiver write). Receiver and folder are set from
-  the page (the "Receiver" chip); the saved choice lives in `<state>.dest` and overrides `--dest` on restart.
+  Views: Choose files, Transfers, Setup (settings; tests: link, iperf3, source read, receiver write; restart).
+  Receiver and folder are set from the page (the "Receiver" status); the saved choice lives in `<state>.dest` and overrides `--dest` on restart.
   The Receiver box lists the receiving machine's mounted CIFS/NFS shares (`findmnt` over SSH) as one-click folders
   and flags Files-app (gvfs) shares as unusable.
   Wide screens (>=1200px) split it: files left, transfers right, no top bar; the receiver status and a small Setup
   toggle (tests, settings, restart) head the right column. Always dark theme.
-  Tests card has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
+  Setup has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
   so updates need no sudo: copy the new file into `/opt/transfer` (owned by the admin user) and press Restart.
   Streams and files-at-once are set in the Setup panel and saved in `<state>.settings` (wins over `--streams/--jobs`).
 - `install.sh`: idempotent installer (default role `both`). Builds bbcp from the pinned ICRAR commit.
@@ -59,7 +59,7 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 
 ## Test results so far (LAN bench)
 - Single 30 GB file from a Samsung T7 to the receiver's NVMe over the direct 10G link: about 3.5 to 4 Gbps. Not yet
-  split into network, drive-read and disk-write ceilings (use the Tests tab). Not yet tested over the real WAN.
+  split into network, drive-read and disk-write ceilings (use Setup > Speed tests). Not yet tested over the real WAN.
 
 ## Open items
 - Real WAN test (65 to 80 ms): confirm BBR and buffers, raise `--streams` if below 3 Gbps, check shared uplink.
