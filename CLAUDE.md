@@ -12,9 +12,11 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   the page (the "Receiver" chip); the saved choice lives in `<state>.dest` and overrides `--dest` on restart.
   The Receiver box lists the receiving machine's mounted CIFS/NFS shares (`findmnt` over SSH) as one-click folders
   and flags Files-app (gvfs) shares as unusable.
-  Wide screens (>=1200px) split it: files left, transfers right. Always dark theme.
+  Wide screens (>=1200px) split it: files left, transfers right, no top bar; the receiver status and a small Setup
+  toggle (tests, settings, restart) head the right column. Always dark theme.
   Tests card has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
   so updates need no sudo: copy the new file into `/opt/transfer` (owned by the admin user) and press Restart.
+  Streams and files-at-once are set in the Setup panel and saved in `<state>.settings` (wins over `--streams/--jobs`).
 - `install.sh`: idempotent installer (default role `both`). Builds bbcp from the pinned ICRAR commit.
 - `config/`: sysctl tuning (BBR, fq, 64 MB buffers), polkit rule for udisks, systemd unit template.
 

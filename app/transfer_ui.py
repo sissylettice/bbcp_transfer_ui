@@ -388,7 +388,7 @@ def test_write():
 def api_test(body):
     kind = str(body.get("kind", ""))
     if kind in ("link", "net", "write") and not CFG.host:
-        raise ValueError("set the receiver first (click the Receiver chip at the top)")
+        raise ValueError("set the receiver first (click the Receiver status above Transfers)")
     fn = {"link": test_link, "net": test_net, "write": test_write,
           "read": lambda: test_read(str(body.get("path", "")))}.get(kind)
     if not fn:
@@ -972,7 +972,7 @@ def api_restart(body):
 
 def api_queue(paths, subfolder, move_src):
     if not CFG.host:
-        raise ValueError("set the receiver first (click the Receiver chip at the top)")
+        raise ValueError("set the receiver first (click the Receiver status above Transfers)")
     files, truncated = expand(paths)
     sub = clean_subfolder(subfolder)
     added = skipped = 0
@@ -1005,6 +1005,11 @@ def api_action(action, body):
         elif action == "settings":
             CFG.streams = max(1, min(64, int(body.get("streams", CFG.streams))))
             CFG.jobs = max(1, min(8, int(body.get("jobs", CFG.jobs))))
+            try:
+                with open(CFG.state + ".settings", "w") as f:
+                    json.dump({"streams": CFG.streams, "jobs": CFG.jobs}, f)
+            except OSError:
+                log.warning("could not save settings to %s.settings", CFG.state)
         elif action == "clear":
             ITEMS[:] = [i for i in ITEMS if i["status"] not in ("done", "cancelled")]
         elif action in ("cancel", "retry"):
@@ -1141,7 +1146,7 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
 <title>Send files</title>
 <style>
-:root{color-scheme:dark;--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--mut:#9aa1ab;--line:#2c3038;--acc:#5b8cff;--ok:#34c76b;--bad:#f06a6a;--warn:#f0a53a}
+:root{scrollbar-color:#3a3f48 transparent;color-scheme:dark;--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--mut:#9aa1ab;--line:#2c3038;--acc:#5b8cff;--ok:#34c76b;--bad:#f06a6a;--warn:#f0a53a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;padding-bottom:150px}
 header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 h1{font-size:18px;margin:0 8px 0 0}
@@ -1183,33 +1188,23 @@ input[type=checkbox]{width:18px;height:18px}
 .sum label{font-size:13px;color:var(--mut)}.sum input[type=number]{width:64px;font:inherit;padding:5px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 #toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;z-index:9}
 [hidden]{display:none!important}
-.xhead{display:none}
+button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{background:var(--acc);border-color:var(--acc);color:#fff}
 @media(min-width:1200px){
  body{padding-bottom:20px}
  main{max-width:1760px;display:grid;grid-template-columns:minmax(0,3fr) minmax(420px,2fr);gap:18px;align-items:start}
- #xfer,#xfer[hidden]{display:block!important;position:sticky;top:64px;max-height:calc(100vh - 80px);overflow:auto}
- .xhead{display:block;margin:0 0 10px}
- #tabXfer{display:none}
+ header{display:none}
+ #right{position:sticky;top:14px;max-height:calc(100vh - 28px);overflow:auto}
+ #tests{margin-bottom:14px}
+ #tabChoose,#tabXfer,#nycTop{display:none}
  #bar{position:sticky;bottom:10px;margin-top:12px;border:1px solid var(--line);border-radius:12px}
  #bar .in{max-width:none}
 }
 </style></head><body>
 <header>
  <h1>Send files</h1>
- <span id="nyc" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
- <span id="speed" class="chip" hidden></span>
- <nav><button id="tabChoose" class="tab on">Choose files</button><button id="tabXfer" class="tab">Transfers <span id="badge"></span></button><button id="tabTests" class="tab">Tests</button></nav>
+ <span id="nycTop" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
+ <nav><button id="tabChoose" class="tab on">Choose files</button><button id="tabXfer" class="tab">Transfers <span id="badge"></span></button><button id="tabTests" class="tab">Setup</button></nav>
 </header>
-<div id="destbox" class="card" style="max-width:1000px;margin:12px auto 0;padding:12px 16px" hidden>
- <b>Destination</b>
- <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
-  <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
-  <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
-  <button id="dsave" class="pri">Test and save</button><button id="dclose">Close</button>
- </div>
- <div id="dshares" style="margin:8px 0 4px"></div>
- <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
-</div>
 <main>
  <div id="left">
  <section id="choose">
@@ -1236,12 +1231,46 @@ input[type=checkbox]{width:18px;height:18px}
    </div>
   </div>
  </section>
+ <div id="bar" hidden><div class="in">
+ <div><b id="selInfo"></b> <a id="selToggle" style="color:var(--acc);cursor:pointer;font-size:13px">show list</a></div>
+ <div id="selList" hidden></div>
+ <div class="line">
+  <input id="sub" type="text" placeholder="Subfolder on receiver (optional), e.g. Show/Day 1">
+  <label style="font-size:13px"><input id="mv" type="checkbox"> Move sent files to _Sent on the source drive</label>
+  <button id="clearSel">Clear</button><button id="send" class="pri">Send</button>
+ </div>
+</div></div>
+ </div>
+ <div id="right">
+ <div id="xtop">
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px">
+   <span id="nyc" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
+   <button id="setupBtn" class="small" title="Speed tests and service restart">Setup</button>
+  </div>
+  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
+ <b>Destination</b>
+ <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
+  <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
+  <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
+  <button id="dsave" class="pri">Test and save</button><button id="dclose">Close</button>
+ </div>
+ <div id="dshares" style="margin:8px 0 4px"></div>
+ <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
+</div>
+ </div>
  <section id="tests" hidden>
   <div class="card" style="padding:14px 16px">
+   <b>Transfer settings</b>
+   <div class="tools sum" style="flex-wrap:wrap;margin:8px 0 0;padding:0">
+    <label>Streams per file <input id="streams" type="number" min="1" max="64"></label>
+    <label>Files at once <input id="jobs" type="number" min="1" max="8"></label>
+    <small style="color:var(--mut)">Saved, and used from the next file on.</small>
+   </div>
+   <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
    <b>Speed tests</b>
    <p style="color:var(--mut);margin:6px 0 12px">Find out which part is the slowest: the link, the source drive or the receiver's disk. The lowest number is your ceiling. Tests slow down running transfers.</p>
    <div class="tools" style="flex-wrap:wrap">
-    <input id="tpath" type="text" placeholder="File to read for the drive test (full path; or select one in Choose files)" style="flex:1 1 320px">
+    <input id="tpath" type="text" placeholder="File to read for the drive test (full path, or tick a file in the list)" style="flex:1 1 320px">
    </div>
    <div class="tools" style="flex-wrap:wrap">
     <button id="tLink">Link speed</button><button id="tNet">Network (iperf3)</button>
@@ -1256,27 +1285,17 @@ input[type=checkbox]{width:18px;height:18px}
    </div>
   </div>
  </section>
- <div id="bar" hidden><div class="in">
- <div><b id="selInfo"></b> <a id="selToggle" style="color:var(--acc);cursor:pointer;font-size:13px">show list</a></div>
- <div id="selList" hidden></div>
- <div class="line">
-  <input id="sub" type="text" placeholder="Subfolder on receiver (optional), e.g. Show/Day 1">
-  <label style="font-size:13px"><input id="mv" type="checkbox"> Move sent files to _Sent on the source drive</label>
-  <button id="clearSel">Clear</button><button id="send" class="pri">Send</button>
- </div>
-</div></div>
- </div>
  <section id="xfer" hidden>
-  <h3 class="xhead">Transfers</h3>
-  <div class="card sum">
-   <div id="summary"></div>
-   <span style="flex:1"></span>
-   <label>Streams <input id="streams" type="number" min="1" max="64"></label>
-   <label>Files at once <input id="jobs" type="number" min="1" max="8"></label>
-   <button id="pause">Pause</button><button id="retryAll">Retry failed</button><button id="clearDone">Clear finished</button>
+  <div class="card sum" style="flex-direction:column;align-items:stretch;gap:10px">
+   <div style="display:flex;align-items:baseline;gap:12px">
+    <div id="summary" style="flex:1;min-width:0"></div>
+    <b id="speed" style="font-size:20px;color:var(--acc);white-space:nowrap" title="Total transfer rate" hidden></b>
+   </div>
+   <div style="display:flex;flex-wrap:wrap;gap:10px"><button id="pause">Pause</button><button id="retryAll">Retry failed</button><button id="clearDone">Clear finished</button></div>
   </div>
   <div id="items" class="card"></div>
  </section>
+ </div>
 </main>
 <div id="toast"></div>
 <script>
@@ -1290,15 +1309,19 @@ function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';cl
 const sel=new Map();let cur='',entries=[];
 
 const WIDE=matchMedia('(min-width:1200px)');
-WIDE.addEventListener('change',()=>{if(WIDE.matches&&!$('#xfer').hidden)showTab('choose')});
-function showTab(n){if(WIDE.matches&&n==='xfer')n='choose';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
+let testsOpen=false;
+WIDE.addEventListener('change',()=>showTab('choose'));
+function showTab(n){
+ if(WIDE.matches){if(n==='tests')testsOpen=!testsOpen;$('#choose').hidden=false;$('#xfer').hidden=false;$('#tests').hidden=!testsOpen;
+  $('#xtop').hidden=false;$('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
+ testsOpen=false;$('#xtop').hidden=n!=='xfer';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
 $('#tabTests').onclick=()=>{if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
  try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
 for(const k of['link','net','read','write'])$('#t'+k[0].toUpperCase()+k.slice(1)).onclick=async()=>{const b=event.target;b.disabled=true;await runTest(k,false);b.disabled=false};
 $('#tAll').onclick=async()=>{const b=$('#tAll');b.disabled=true;$('#tout').innerHTML='';for(const k of['link','net','read','write'])await runTest(k,true);b.disabled=false};
-$('#tabChoose').onclick=()=>showTab('choose');
+$('#tabChoose').onclick=()=>showTab('choose');$('#setupBtn').onclick=()=>$('#tabTests').click();
 let startedAt=null;
 $('#restart').onclick=async()=>{const b=$('#restart');const c=(lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0;
  if(!confirm(c?c+' file(s) are sending right now. They will start over after the restart. Restart anyway?':'Restart the transfer page service now?'))return;
@@ -1349,13 +1372,14 @@ async function browse(path){if(!path)return loadRoots();
  $('#crumbs').replaceChildren(...j.crumbs.flatMap((c,i)=>[i?el('span',{},'›'):null,el('a',{onclick:()=>browse(c.path)},c.name)]).filter(Boolean));
  renderList(j.truncated)}catch(e){toast(e.message)}}
 
+function testFile(e){if(e.dir||$('#tests').hidden)return;const t=$('#tpath');t.value=e.path;t.style.borderColor='var(--acc)';clearTimeout(testFile.t);testFile.t=setTimeout(()=>t.style.borderColor='',1200)}
 function renderList(trunc){const f=$('#filter').value.trim().toLowerCase();const v=$('#view');const shown=entries.filter(e=>!f||e.name.toLowerCase().includes(f));
  if(!shown.length){v.replaceChildren(el('div',{class:'card empty'},entries.length?'Nothing matches the filter.':'This folder is empty.'));return}
  const all=el('input',{type:'checkbox',onchange:ev=>{for(const e of shown){if(ev.target.checked)sel.set(e.path,e);else sel.delete(e.path)}renderList(trunc);updateBar()}});
  all.checked=shown.every(e=>sel.has(e.path));
  const head=el('div',{class:'row head'},all,el('span',{class:'nm'},'Select all ('+shown.length+')'),el('span',{class:'meta'},'Size'));
- const rows=shown.map(e=>{const cb=el('input',{type:'checkbox',onchange:ev=>{if(ev.target.checked)sel.set(e.path,e);else sel.delete(e.path);renderList(trunc);updateBar()}});cb.checked=sel.has(e.path);
-  const nm=el('span',{class:'nm'+(e.dir?' dir':''),onclick:e.dir?()=>browse(e.path):null},(e.dir?'📁 ':'🎞 ')+e.name);
+ const rows=shown.map(e=>{const cb=el('input',{type:'checkbox',onchange:ev=>{if(ev.target.checked){sel.set(e.path,e);testFile(e)}else sel.delete(e.path);renderList(trunc);updateBar()}});cb.checked=sel.has(e.path);
+  const nm=el('span',{class:'nm'+(e.dir?' dir':''),onclick:e.dir?()=>browse(e.path):()=>testFile(e)},(e.dir?'📁 ':'🎞 ')+e.name);
   return el('div',{class:'row'},cb,nm,el('span',{class:'meta'},e.dir?'':fb(e.size)))});
  v.replaceChildren(el('div',{class:'card'},head,rows,trunc?el('div',{class:'empty'},'Showing the first 5000 entries. Use the filter.'):null))}
 $('#filter').oninput=()=>renderList(false);
@@ -1375,6 +1399,7 @@ let paused=false,lastStatus=null;
 async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
 $('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden&&$('#dhost').value.trim())findShares()};
+$('#nycTop').onclick=()=>{showTab('xfer');if($('#destbox').hidden)$('#nyc').click()};
 function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
  const cur=$('#dfolder').value.trim().replace(/\/+$/,'');
  const btns=f.shares.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');return el('button',{class:on?'pri':'',style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:s.source+' ('+s.fstype+')',
@@ -1388,9 +1413,9 @@ async function findShares(){const id=++findSeq;try{const f=await api('/api/remot
 $('#dhost').onchange=()=>{if($('#dhost').value.trim())findShares()};
 $('#dclose').onclick=()=>{$('#destbox').hidden=true};
 $('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Testing…';try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Saved: '+j.dest;toast('Destination set');showShares(j.found);poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message}b.disabled=false};
-function render(s){paused=s.paused;const h=s.health;const n=$('#nyc');
+function render(s){paused=s.paused;const h=s.health;
  if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host)$('#destbox').hidden=false;else if(!$('#destbox').hidden)findShares()}
- if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent=s.dest+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.textContent=s.dest?s.dest+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}
+ for(const n of[$('#nyc'),$('#nycTop')]){if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent='Receiver: '+s.dest+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.textContent=s.dest?'Receiver: '+s.dest+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}}
  const c=s.counts;const active=(c.sending||0)+(c.verifying||0),q=c.queued||0,fl=c.failed||0;
  const sp=$('#speed');if(active){sp.hidden=false;sp.textContent=fr(s.speed)}else sp.hidden=true;
  $('#badge').textContent=(active+q+fl)?'('+(active+q)+(fl?' · '+fl+' failed':'')+')':'';
@@ -1411,7 +1436,7 @@ $('#retryAll').onclick=async()=>{await api('/api/retry_failed',{});poll()};
 $('#clearDone').onclick=async()=>{await api('/api/clear',{});poll()};
 for(const id of['streams','jobs'])$('#'+id).onchange=async()=>{try{await api('/api/settings',{streams:+$('#streams').value,jobs:+$('#jobs').value});poll()}catch(e){toast(e.message)}};
 setInterval(poll,1500);
-loadRoots();poll();
+showTab('choose');loadRoots();
 </script></body></html>
 """
 
@@ -1472,6 +1497,13 @@ def main():
         CFG.dest = CFG.host = CFG.remote_root = ""
     CFG.roots = [r for r in (x.strip() for x in args.roots.split(",")) if r]
     CFG.streams, CFG.jobs, CFG.window = args.streams, args.jobs, args.window
+    try:  # streams / files at once saved from the Setup panel win over the command line
+        with open(args.state + ".settings") as f:
+            saved = json.load(f)
+        CFG.streams = max(1, min(64, int(saved.get("streams", CFG.streams))))
+        CFG.jobs = max(1, min(8, int(saved.get("jobs", CFG.jobs))))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     CFG.retries, CFG.checksum, CFG.bbcp_extra = args.retries, args.checksum, args.bbcp_extra
     CFG.password, CFG.state, CFG.paused = args.password, args.state, False
     CFG.tool, CFG.rclone_extra = args.tool, args.rclone_extra
