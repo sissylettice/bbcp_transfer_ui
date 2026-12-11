@@ -44,6 +44,11 @@ It is safe to run again.
   `/etc/transfer-ui/smb/` (root only). To receive into a NAS, add the share on the receiving machine's page and set
   the Receiver folder to `/mnt/<name>`. Use the NAS's IP address. Don't use shares opened in the Files app
   (`/run/user/.../gvfs/...`): bbcp can't write to them.
+  If a NAS goes offline, its shares show as *not responding* (the page checks with a 3-second limit, so it doesn't
+  hang) with a *Force unmount* button. That button works on any SMB/NFS share under `/mnt` or `/media`, including
+  ones not added from the page. Shares added from the page can be mounted again with *Mount* once the NAS is back.
+- **File dates:** received files keep the source's modified date. On SMB shares they also keep its creation date;
+  on the receiver's own Linux disks the creation date is the arrival time (Linux can't change it).
 - **Speeds and settings:** the page's *Setup* panel measures link speed, iperf3, source-drive read and receiver write,
   sets streams per file and files at once (saved), and restarts the page's service after an update.
 - **Changing the receiver:** click the Receiver status on the page. It tests the connection and folder first, and lists

@@ -27,6 +27,11 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   (Network shares): `app/transfer_netmount.py` installed as root-only `/usr/local/sbin/transfer-netmount`, run via a
   sudoers rule allowing just that file. Each share is a systemd unit `mnt-<name>.mount` (marker on line 1; only marked
   units are touched), login in `/etc/transfer-ui/smb/<name>.cred` (600). Not fstab, so a bad entry can't block boot.
+  A dead NAS (server gone) makes any stat/statvfs/realpath on its mount hang, so the page never touches CIFS/NFS
+  mounts directly: `alive()` probes them in a thread with a 3 s limit (one probe per share at a time) and
+  `detect_mounts()` uses /proc/mounts paths as-is. Dead shares get "Force unmount" (helper `forceunmount PATH`:
+  umount2 with MNT_FORCE|MNT_DETACH, any CIFS/NFS mount under /mnt or /media). Seen 2026-12-11: NAS 192.168.103.213
+  dropped off and `ls /mnt` hung on both machines.
   No `x-systemd.automount` (autofs is hidden from the page). gvfs (Files-app) mounts don't work with bbcp.
 - Page password comes from `$TRANSFER_UI_PASSWORD` (`/etc/transfer-ui.env`, mode 600), not argv.
 - Names used in docs: "sender" and "receiver", not city names.
@@ -44,6 +49,9 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   (skip the check) and checks free space itself with `df` on the receiver before each file.
 - `-r` is recursive (not a rate limit; `-x` is). `-P` prints about once a second despite the help text.
   Data port defaults to 5031; all streams use that one port. Progress line: `bbcp: 261209 16:33:58  6% done; 20.1 MB/s`.
+- Dates: after the final rename the page sets the source's modified time (`touch`) and, on SMB receivers only,
+  its creation time (`user.cifs.creationtime` xattr; source btime via `stat -c %.9W`). Must be after the rename:
+  renaming on the Synology share reset mtime. ext4/exFAT receivers can't take a creation time. Verified 2026-12-11.
 - The page accepts a nonzero exit from the tool only if remote size matches and local and remote sha256 match.
 
 ## Network gotchas found in testing

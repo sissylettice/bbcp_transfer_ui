@@ -37,6 +37,9 @@ Network shares (NAS)
   "Add network share" mounts an SMB share at /mnt/<name> on this machine through the
   root helper /usr/local/sbin/transfer-netmount (app/transfer_netmount.py), which this
   user may run with sudo (/etc/sudoers.d/transfer-netmount, written by install.sh).
+  A share whose server stops answering is shown as "not responding" (checked in a
+  background thread with a 3 s limit, so the page never hangs on it) with a
+  "Force unmount" button, which works for any CIFS/NFS mount under /mnt or /media.
 
 Choosing the transfer program
   --tool bbcp (default) uses many TCP streams per file. --tool rclone sends each file
@@ -111,10 +114,72 @@ def detect_mounts():
                 if fst in PSEUDO_FS:
                     continue
                 if mp.startswith(("/media/", "/mnt/", "/run/media/")):
-                    out.append((os.path.realpath(mp), fst))
+                    # The kernel already gives the real path. No realpath() here: it stats the mount
+                    # point, which hangs when that is a network share whose server is gone.
+                    out.append((mp, fst))
     except OSError:
         pass
     return out
+
+
+NET_FS = {"cifs", "smb3", "nfs", "nfs4"}
+PROBES = {}                     # mount point -> {"ev", "ok", "start", "t"}
+PROBE_LOCK = threading.Lock()
+PROBE_WAIT, PROBE_TTL = 3.0, 15.0
+
+
+def _probe(path, pr):
+    try:
+        os.statvfs(path)        # CIFS/NFS ask the server, so this blocks while the server is gone
+        pr["ok"] = True
+    except OSError:
+        pr["ok"] = False
+    pr["t"] = time.time()
+    pr["ev"].set()
+
+
+def alive(paths):
+    """{mount point: answering?} for network shares. Each check runs in its own thread and counts as
+    dead if the server doesn't answer within PROBE_WAIT s. While a check is still stuck no new one is
+    started, so a dead share never piles up threads, and callers don't wait on it again."""
+    now, pend, out = time.time(), {}, {}
+    with PROBE_LOCK:
+        for p in paths:
+            pr = PROBES.get(p)
+            if pr and not pr["ev"].is_set():
+                if now - pr["start"] > PROBE_WAIT:
+                    out[p] = False          # still stuck from an earlier check
+                else:
+                    pend[p] = pr
+                continue
+            if pr and now - pr["t"] < PROBE_TTL:
+                out[p] = pr["ok"]
+                continue
+            pr = PROBES[p] = {"ev": threading.Event(), "ok": False, "start": now, "t": 0}
+            threading.Thread(target=_probe, args=(p, pr), daemon=True).start()
+            pend[p] = pr
+    end = now + PROBE_WAIT
+    for p, pr in pend.items():
+        pr["ev"].wait(max(0.0, end - time.time()))
+        out[p] = pr["ev"].is_set() and pr["ok"]
+    return out
+
+
+def dead_share(path):
+    """The mount point of the unresponsive network share holding <path>, or None.
+    Uses only string checks on the path, so it never touches the dead share itself."""
+    p = os.path.normpath(os.path.abspath(path or "/"))
+    for mp, fst in sorted(detect_mounts(), key=lambda m: len(m[0]), reverse=True):
+        if fst in NET_FS and (p == mp or p.startswith(mp.rstrip("/") + "/")):
+            return None if alive([mp])[mp] else mp
+    return None
+
+
+def check_share(path):
+    d = dead_share(path)
+    if d:
+        raise PermissionError(f"{d} is not responding (the NAS is off or unreachable). "
+                              "Force-unmount it from Drives if it stays down.")
 
 
 def allowed_roots():
@@ -132,8 +197,13 @@ def root_of(real, roots):
 
 def get_roots():
     kinds = dict(detect_mounts())
+    ok = alive([p for p, k in kinds.items() if k in NET_FS])   # all shares checked at once
     out = []
     for path in allowed_roots():
+        if ok.get(path) is False:
+            out.append({"name": os.path.basename(path) or path, "path": path, "kind": kinds[path],
+                        "total": 0, "free": 0, "dead": True})
+            continue
         try:
             du = shutil.disk_usage(path)
         except OSError:
@@ -153,6 +223,7 @@ def hidden_or_junk(name, is_dir):
 
 
 def browse(path):
+    check_share(path)
     roots = allowed_roots()
     real = os.path.realpath(path)
     root = root_of(real, roots)
@@ -187,6 +258,7 @@ def expand(paths, limit=None):
     roots = allowed_roots()
     out, truncated = [], False
     for p in paths:
+        check_share(p)
         real = os.path.realpath(p)
         root = root_of(real, roots)
         if root is None:
@@ -351,6 +423,9 @@ def test_net():
 
 
 def test_read(path):
+    d = dead_share(path)
+    if d:
+        return [_res("Read source file", note=f"{d} is not responding (NAS off or unreachable)", ok=False)]
     roots = allowed_roots()
     real = os.path.realpath(path or "")
     if not path or root_of(real, roots) is None or not os.path.isfile(real):
@@ -430,11 +505,15 @@ def remote_shares(host):
     """Network shares mounted on the receiver (CIFS/NFS), offered as destination folders.
     Shares opened in the Files app (gvfs) are listed separately: bbcp cannot write to them."""
     host = norm_host(host)
+    # Free space per share with a 3 s limit each: findmnt's own AVAIL column would hang on a share whose
+    # server is gone, and so would the whole list. A share that doesn't answer is reported as "dead".
+    script = ("findmnt -rn -t cifs,smb3,nfs,nfs4 -o TARGET,SOURCE,FSTYPE | while read -r t s f; do "
+              "a=$(timeout -s KILL 3 stat -f -c '%a*%S' \"$(printf '%b' \"$t\")\" 2>/dev/null) "
+              "&& echo \"$t $s $f $((a))\" || echo \"$t $s $f dead\"; done; echo ---; "
+              "ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true")
     try:
-        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host,
-                            "findmnt -rnb -t cifs,smb3,nfs,nfs4 -o TARGET,SOURCE,FSTYPE,AVAIL; echo ---; "
-                            "ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true"],
-                           capture_output=True, text=True, timeout=20)
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host, script],
+                           capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
         raise ValueError("timed out connecting to " + host)
     if r.returncode != 0:
@@ -445,11 +524,13 @@ def remote_shares(host):
         p = line.split()
         if len(p) < 3:
             continue
+        dead = len(p) > 3 and p[3] == "dead"
         try:
-            free = int(p[3]) if len(p) > 3 else None
+            free = int(p[3]) if len(p) > 3 and not dead else None
         except ValueError:
             free = None
-        shares.append({"path": _unhex(p[0]), "source": _unhex(p[1]), "fstype": p[2], "free": free})
+        shares.append({"path": _unhex(p[0]), "source": _unhex(p[1]), "fstype": p[2], "free": free,
+                       "dead": dead})
     gvfs = [ln.rstrip("/") for ln in gv.splitlines() if ln.strip()]
     return {"host": host, "shares": shares, "gvfs": gvfs}
 
@@ -625,8 +706,9 @@ def list_shares():
             continue
         kv = dict(ln.split("=", 1) for ln in lines if "=" in ln and not ln.startswith("#"))
         where = kv.get("Where", "")
+        is_on = where in mounted
         out.append({"name": where.rpartition("/")[2], "what": kv.get("What", ""), "path": where,
-                    "mounted": os.path.realpath(where) in mounted})
+                    "mounted": is_on, "dead": is_on and not alive([where])[where]})
     return out
 
 
@@ -670,6 +752,17 @@ def api_shares(action, body):
                    "check the NAS account's permissions on the share)"
         log.info("network share %s mounted at %s", res.get("what"), where)
         return {"ok": True, "path": where, "message": f"Mounted at {where}{note}"}
+    if action == "forceunmount":
+        # Any network share under /mnt or /media whose server stopped answering, added from the page or not.
+        # Files being read from it fail; the folder stays (empty) and a page-added share can be mounted again.
+        path = str(body.get("path", ""))
+        if dict(detect_mounts()).get(path) not in NET_FS:
+            raise ValueError("that is not a mounted network share")
+        netmount(["forceunmount", path], timeout=60)
+        with PROBE_LOCK:
+            PROBES.pop(path, None)
+        log.warning("network share at %s force-unmounted from the page", path)
+        return {"ok": True, "message": f"{path} unmounted"}
     name = str(body.get("name", ""))
     if not SHARE_NAME_RE.match(name):
         raise ValueError("bad share name")
@@ -751,12 +844,36 @@ def run_tool(it, cmd):
     return rc, " | ".join(tail)[-300:]
 
 
+def birth_time(path):
+    """Creation time of a local file (statx via GNU stat), or None if the filesystem doesn't keep one."""
+    try:
+        r = subprocess.run(["stat", "-c", "%.9W", "--", path], capture_output=True, text=True, timeout=10)
+        bt = float(r.stdout.strip())
+        return bt if r.returncode == 0 and bt > 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+# Sets an SMB file's creation time (Windows FILETIME: 100 ns steps since 1601) through the CIFS client.
+SET_BTIME_PY = ("import os,struct,sys;os.setxattr(sys.argv[1],'user.cifs.creationtime',"
+                "struct.pack('<Q',int((float(sys.argv[2])+11644473600)*10**7)))")
+
+
 def finish_remote_move(it, tmp):
+    """Rename the finished file into place, then give it the source's dates. Dates are set after the rename
+    (renaming on an SMB share resets the modified date) and failures are ignored. The creation date can only be
+    set on SMB shares (stat -f type fe534d42/ff534d42); Linux disks always keep the arrival time."""
     q = shlex.quote
     sub = it.get("subfolder", "")
     target = f"{CFG.remote_root}/{sub + '/' if sub else ''}{it['rel']}"
+    dates = f'touch -c -m -d @{it["mtime"]:.6f} -- "$t" 2>/dev/null; '
+    bt = birth_time(it["src"])
+    if bt:
+        dates += (f'case $(stat -f -c %t -- "$t") in fe534d42|ff534d42) '
+                  f'python3 -I -c {q(SET_BTIME_PY)} "$t" {bt:.6f} 2>/dev/null;; esac; ')
     cmd = (f"mkdir -p {q(os.path.dirname(target))} && t={q(target)} && "
-           f'if [ -e "$t" ]; then t="$t.$(date +%s)"; fi && mv -- {q(tmp)} "$t" && echo "$t"')
+           f'if [ -e "$t" ]; then t="$t.$(date +%s)"; fi && mv -- {q(tmp)} "$t" || exit 1; '
+           f'{dates}echo "$t"')
     r = ssh(cmd)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "remote rename failed")
@@ -841,6 +958,9 @@ def verify_after_error(it, tmp):
 
 def transfer(it):
     src = it["src"]
+    d = dead_share(src)
+    if d:
+        return fail(it, f"source share {d} is not responding (NAS off or unreachable)")
     try:
         st = os.stat(src)
     except OSError as e:
@@ -1160,6 +1280,7 @@ main{max-width:1000px;margin:0 auto;padding:14px 16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
 .tile{padding:16px;cursor:pointer}.tile:hover{border-color:var(--acc)}
+.tile.dead{cursor:default;border-color:var(--bad)}.tile.dead:hover{border-color:var(--bad)}.tile small.bad{color:var(--bad)}
 .tile b{display:block;font-size:16px;margin-bottom:4px}.tile small{color:var(--mut);word-break:break-all}
 .crumbs{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-bottom:10px}
 .crumbs a{color:var(--acc);cursor:pointer;padding:2px 4px}.crumbs span{color:var(--mut)}
@@ -1337,7 +1458,8 @@ async function loadRoots(quiet){cur='';entries=[];$('#tools').hidden=true;$('#cr
  try{const[j,d]=await Promise.all([api('/api/roots'),api('/api/devices')]);if(cur!=='')return;
  const byMp={};for(const x of d.devices)if(x.mountpoint)byMp[x.mountpoint]=x;
  const un=d.devices.filter(x=>!x.mountpoint);
- const tiles=j.roots.map(r=>{const dv=byMp[r.path];return el('div',{class:'card tile',onclick:()=>browse(r.path)},el('b',{},r.name),el('small',{},r.kind+' · '+fb(r.free)+' free of '+fb(r.total)),el('div',{},el('small',{},r.path)),dv?el('button',{style:'margin-top:8px',onclick:ev=>{ev.stopPropagation();eject(dv.dev)}},'Eject'):null)});
+ const tiles=j.roots.map(r=>{if(r.dead)return el('div',{class:'card tile dead'},el('b',{},r.name),el('small',{class:'bad'},r.kind+' · not responding (NAS off or unreachable)'),el('div',{},el('small',{},r.path)),el('button',{style:'margin-top:8px',onclick:()=>forceUnmount(r.path)},'Force unmount'));
+  const dv=byMp[r.path];return el('div',{class:'card tile',onclick:()=>browse(r.path)},el('b',{},r.name),el('small',{},r.kind+' · '+fb(r.free)+' free of '+fb(r.total)),el('div',{},el('small',{},r.path)),dv?el('button',{style:'margin-top:8px',onclick:ev=>{ev.stopPropagation();eject(dv.dev)}},'Eject'):null)});
  put(v,
   tiles.length?el('div',{class:'tiles'},tiles):el('div',{class:'card empty'},'No mounted drives or shares yet. Plug in a drive and mount it below, or mount a NAS share on this machine (under /mnt), or start the app with --roots.'),
   un.length?el('h3',{style:'margin:18px 0 8px'},'Plugged in, not mounted'):null,
@@ -1350,10 +1472,12 @@ async function loadShares(){$('#shares').hidden=cur!=='';if(cur!=='')return;
   $('#shAddBtn').hidden=false;
   L.replaceChildren(j.shares.length?el('div',{class:'card'},j.shares.map(s=>el('div',{class:'row'},
    el('span',{class:'nm'},'🗄 '+s.name+' · '+s.what+' → '+s.path),
-   el('span',{class:'meta',style:'color:var(--'+(s.mounted?'ok':'bad')+')'},s.mounted?'mounted':'not mounted'),
-   s.mounted?el('button',{onclick:()=>shareAct('unmount',s.name)},'Unmount'):el('button',{class:'pri',onclick:()=>shareAct('mount',s.name)},'Mount'),
+   el('span',{class:'meta',style:'color:var(--'+(s.mounted&&!s.dead?'ok':'bad')+')'},s.dead?'not responding':s.mounted?'mounted':'not mounted'),
+   s.dead?el('button',{onclick:()=>forceUnmount(s.path)},'Force unmount'):s.mounted?el('button',{onclick:()=>shareAct('unmount',s.name)},'Unmount'):el('button',{class:'pri',onclick:()=>shareAct('mount',s.name)},'Mount'),
    el('button',{onclick:()=>{if(confirm('Remove '+s.name+'? It is unmounted and forgotten on this machine (files on the NAS are not touched).'))shareAct('remove',s.name)}},'Remove')))):'')}
  catch(e){}}
+async function forceUnmount(path){if(!confirm('Force-unmount '+path+'?\n\nIts server is not answering. The share is cut off right away: anything still reading from it gets an error, and files on the NAS are not touched. The empty folder stays; shares added on this page can be mounted again with Mount once the NAS is back.'))return;
+ try{toast('Unmounting…');const j=await api('/api/share_forceunmount',{path});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 async function shareAct(action,name){try{toast(action==='mount'?'Mounting…':'Working…');const j=await api('/api/share_'+action,{name});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 $('#shAddBtn').onclick=()=>{$('#shForm').hidden=!$('#shForm').hidden};
 $('#shCancel').onclick=()=>{$('#shForm').hidden=true;$('#shPass').value=''};
@@ -1402,7 +1526,9 @@ $('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden&&$(
 $('#nycTop').onclick=()=>{showTab('xfer');if($('#destbox').hidden)$('#nyc').click()};
 function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
  const cur=$('#dfolder').value.trim().replace(/\/+$/,'');
- const btns=f.shares.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');return el('button',{class:on?'pri':'',style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:s.source+' ('+s.fstype+')',
+ const btns=f.shares.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');
+  if(s.dead)return el('button',{disabled:true,style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0;color:var(--bad)',title:s.source+' is not answering on '+f.host},'🗄 '+s.path+' · not responding');
+  return el('button',{class:on?'pri':'',style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:s.source+' ('+s.fstype+')',
   onclick:()=>{$('#dfolder').value=s.path;$('#dsave').click()}},'🗄 '+s.path+(s.free!=null?' · '+fb(s.free)+' free':''))});
  put(box,
   el('div',{style:'font-size:13px;color:var(--mut);margin-bottom:6px'},f.shares.length?'Network shares mounted on '+f.host+' (click to use; add a subfolder after it if you like):':'No network shares are mounted on '+f.host+'. Add one on that machine\'s own page (Choose files > Network shares).'),

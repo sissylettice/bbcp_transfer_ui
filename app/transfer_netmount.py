@@ -12,9 +12,11 @@ belong to the user who ran sudo. Only units this helper wrote (first line is the
   transfer-netmount mount NAME
   transfer-netmount unmount NAME
   transfer-netmount remove NAME
+  transfer-netmount forceunmount PATH   cut off any CIFS/NFS mount under /mnt or /media whose server is gone
   transfer-netmount check
 Prints one JSON object. Exit 0 on success, 1 on error ({"error": "..."}).
 """
+import ctypes
 import json
 import os
 import re
@@ -31,6 +33,8 @@ SHARE_RE = re.compile(r"^[A-Za-z0-9._$-]+(/[A-Za-z0-9._$-]+)*$")   # share, opti
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{0,64}$")
 VERSIONS = ("3.1.1", "3.0", "2.1")
+NET_FS = {"cifs", "smb3", "nfs", "nfs4"}
+MNT_FORCE, MNT_DETACH = 1, 2
 
 
 class Fail(Exception):
@@ -39,6 +43,49 @@ class Fail(Exception):
 
 def run(*cmd, timeout=60):
     return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
+
+
+def mounts():
+    """{mount point: fs type} from the kernel. Never stats the mount points (a dead share would hang)."""
+    out = {}
+    with open("/proc/self/mounts") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 3:
+                out[re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), p[1])] = p[2]
+    return out
+
+
+def detach(where):
+    """Force + lazy unmount straight through umount2(2): aborts requests stuck on the dead server and
+    detaches the mount at once, without the umount command stat'ing the path first."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.umount2(where.encode(), MNT_FORCE | MNT_DETACH) != 0:
+        raise Fail(f"could not unmount {where}: {os.strerror(ctypes.get_errno())}")
+
+
+def stop(unit, where, force=False):
+    """Unmount through systemd; with force, cut it off if systemd can't (server gone, files open)."""
+    try:
+        r = run("systemctl", "stop", os.path.basename(unit), timeout=45)
+        err = r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        err = "timed out"
+    if where in mounts():
+        if not force:
+            raise Fail("could not unmount (files in use, or the server is not answering; "
+                       "use Force unmount) " + err)
+        detach(where)
+
+
+def force_unmount(path):
+    if (not path.startswith(("/mnt/", "/media/")) or os.path.normpath(path) != path
+            or any(c in path for c in "\n\0")):
+        raise Fail("only shares under /mnt or /media")
+    if mounts().get(path) not in NET_FS:
+        raise Fail(f"{path} is not a mounted network share")
+    detach(path)
+    return {"ok": True}
 
 
 def paths(name):
@@ -115,7 +162,7 @@ def add(data):
     unit, cred, where = paths(name)
     if os.path.lexists(unit):
         raise Fail(f"a mount named '{name}' already exists on this machine")
-    if os.path.islink(where) or os.path.ismount(where) or (os.path.isdir(where) and os.listdir(where)):
+    if where in mounts() or os.path.islink(where) or (os.path.isdir(where) and os.listdir(where)):
         raise Fail(f"{where} is already in use; choose another name")
     if os.path.lexists(where) and not os.path.isdir(where):
         raise Fail(f"{where} exists and is not a folder; choose another name")
@@ -170,9 +217,7 @@ WantedBy=remote-fs.target
 
 def remove(name):
     unit, cred, where = owned(name)
-    r = run("systemctl", "stop", os.path.basename(unit), timeout=60)
-    if os.path.ismount(where):
-        raise Fail("could not unmount (files in use?) " + (r.stderr.strip() or ""))
+    stop(unit, where, force=True)       # removing means it should go, even if the NAS is gone
     run("systemctl", "disable", os.path.basename(unit))
     for p in (unit, cred):
         try:
@@ -201,6 +246,8 @@ def main():
         if not isinstance(data, dict):
             raise Fail("bad input")
         return add(data)
+    if len(args) == 2 and args[0] == "forceunmount":
+        return force_unmount(args[1])
     if len(args) == 2 and args[0] in ("mount", "unmount", "remove"):
         if args[0] == "remove":
             return remove(args[1])
@@ -208,11 +255,9 @@ def main():
         if args[0] == "mount":
             start(unit)
         else:
-            r = run("systemctl", "stop", os.path.basename(unit), timeout=60)
-            if os.path.ismount(where):
-                raise Fail("could not unmount (files in use?) " + (r.stderr.strip() or ""))
+            stop(unit, where)
         return {"ok": True}
-    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|check")
+    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|forceunmount PATH|check")
 
 
 if __name__ == "__main__":
