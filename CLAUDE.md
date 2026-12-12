@@ -16,8 +16,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   modes). It also shows this machine's LAN IPs and public IP (Cloudflare `1.1.1.1/cdn-cgi/trace`, cached 10 min).
   The Receiver box lists the receiving machine's mounted CIFS/NFS shares (`findmnt` over SSH) as one-click folders
   and flags Files-app (gvfs) shares as unusable.
-  Wide screens (>=1200px) split it: files left, transfers right, no top bar; the receiver status and a small Setup
-  toggle (tests, settings, restart) head the right column. Always dark theme.
+  A full-width `#topbar` (all widths) holds the site switcher, the Receiver status (click: menu of the last 10
+  receivers that Connected, `<state>.recent`, picking one runs api_dest), a "Receiver ▾" button (details box,
+  `#destwrap` under the bar) and Setup (wide screens only; narrow ones use the header tab). Wide screens (>=1200px)
+  split it: files left, transfers right, no header. Always dark theme.
   Setup has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
   so updates need no sudo: copy the new file into `/opt/transfer` (owned by the admin user) and press Restart.
   Streams and files-at-once (Setup) and the send bar's optional "move sent files to" folder (one name, "" = don't

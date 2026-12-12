@@ -496,7 +496,7 @@ def test_write():
 def api_test(body):
     kind = str(body.get("kind", ""))
     if kind in ("link", "net", "write") and not CFG.host:
-        raise ValueError("set the receiver first (click the Receiver status above Transfers)")
+        raise ValueError("set the receiver first (Receiver, at the top of the page)")
     fn = {"link": test_link, "net": test_net, "write": test_write,
           "read": lambda: test_read(str(body.get("path", "")))}.get(kind)
     if not fn:
@@ -730,6 +730,7 @@ def api_dest(body):
             json.dump({"host": host, "folder": folder}, f)
     except OSError:
         log.warning("could not save destination to %s", CFG.dest_file)
+    remember_dest(host, folder)
     try:
         free = int(r.stdout.split()[3]) * 1024
     except (IndexError, ValueError):
@@ -742,6 +743,36 @@ def api_dest(body):
         found = None
     threading.Thread(target=announce_to, args=(host,), daemon=True).start()
     return {"ok": True, "dest": CFG.dest, "host": host, "folder": folder, "found": found}
+
+
+def load_recent():
+    d = read_json(CFG.state + ".recent", [])
+    return [x for x in d if isinstance(x, dict) and isinstance(x.get("host"), str)
+            and isinstance(x.get("folder"), str)][:10] if isinstance(d, list) else []
+
+
+def remember_dest(host, folder):
+    """Receivers that worked (Connect succeeded), newest first, at most 10: the Receiver menu offers them."""
+    with LOCK:
+        lst = [x for x in load_recent() if (x["host"], x["folder"]) != (host, folder)]
+        lst.insert(0, {"host": host, "folder": folder, "t": int(time.time())})
+        try:
+            write_private(CFG.state + ".recent", json.dumps(lst[:10]) + "\n")
+        except OSError as e:
+            log.warning("could not save the recent receivers: %s", e)
+
+
+def recent_dests():
+    sites = load_sites()["sites"]
+    out = load_recent()
+    if CFG.host and not any((x["host"], x["folder"]) == (CFG.host, CFG.remote_root) for x in out):
+        out.insert(0, {"host": CFG.host, "folder": CFG.remote_root, "t": 0})
+    for x in out:
+        addr = x["host"].rpartition("@")[2]
+        site = next((y for y in sites if addr in (y["lan"], y["wan"])), None)
+        x["label"] = (site["alias"] or site["name"]) if site else ""
+        x["current"] = (x["host"], x["folder"]) == (CFG.host, CFG.remote_root)
+    return out[:10]
 
 
 def health_loop():
@@ -2260,7 +2291,7 @@ def api_status():
                 "sent_dir": CFG.sent_dir,
                 "speed": speed, "done_bytes": done_bytes, "total_bytes": total_bytes,
                 "health": HEALTH, "started": STARTED, "dest": CFG.dest, "host": CFG.host, "folder": CFG.remote_root,
-                "dest_label": dest_label(), "items": items}
+                "dest_label": dest_label(), "recent": recent_dests(), "items": items}
 
 
 def page_title():
@@ -2487,7 +2518,7 @@ def api_restart(body):
 
 def api_queue(paths, subfolder, sent_dir=""):
     if not CFG.host:
-        raise ValueError("set the receiver first (click the Receiver status above Transfers)")
+        raise ValueError("set the receiver first (Receiver, at the top of the page)")
     sent = clean_sent_dir(sent_dir)            # "" = leave sent files where they are
     files, truncated = expand(paths)
     sub = clean_subfolder(subfolder)
@@ -2795,7 +2826,16 @@ input[type=checkbox]{width:18px;height:18px}
 .it{padding:12px;border-bottom:1px solid var(--line)}.it:last-child{border-bottom:0}
 .it .top{display:flex;gap:10px;align-items:center}.it .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
-.sitesel{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:4px 10px;font-size:13px}
+#topbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+.tb{font:inherit;font-size:13px;height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tb:hover{border-color:var(--acc)}.tb.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.tb.ok{color:var(--ok)}.tb.bad{color:var(--bad);border-color:var(--bad)}
+.rwrap{position:relative;min-width:0;max-width:100%}
+.menu{position:absolute;top:40px;left:0;z-index:20;min-width:340px;max-width:min(620px,92vw);background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.4);padding:6px}
+.menu .mh{font-size:12px;color:var(--mut);padding:6px 10px}
+.menu button{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:6px;font-size:13px}
+.menu button:hover{background:var(--bg)}.menu button:disabled{cursor:default;opacity:.8}.menu button small{color:var(--mut)}
+#destwrap{max-width:1760px;margin:0 auto;padding:0 16px}#destwrap #destbox{margin:12px 0 0}
 .via{background:#2a2410;border-bottom:1px solid var(--warn);color:var(--warn);padding:8px 16px;font-size:14px;text-align:center}
 .via a{color:var(--fg);margin-left:10px}
 .st.exists{color:var(--warn)}.st.skipped{color:var(--mut)}
@@ -2810,24 +2850,47 @@ input[type=checkbox]{width:18px;height:18px}
 #toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;z-index:9}
 [hidden]{display:none!important}
 button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{background:var(--acc);border-color:var(--acc);color:#fff}
+@media(max-width:1199px){#setupBtn{display:none}}
 @media(min-width:1200px){
  body{padding-bottom:20px}
  main{max-width:1760px;display:grid;grid-template-columns:minmax(0,3fr) minmax(420px,2fr);gap:18px;align-items:start}
  header{display:none}
  #right{position:sticky;top:14px;max-height:calc(100vh - 28px);overflow:auto}
  #tests{margin-bottom:14px}
- #tabChoose,#tabXfer,#nycTop{display:none}
+ #tabChoose,#tabXfer{display:none}
  #bar{position:sticky;bottom:10px;margin-top:12px;border:1px solid var(--line);border-radius:12px}
  #bar .in{max-width:none}
 }
 </style></head><body>
 <header>
  <h1>Send files</h1>
- <select id="siteSelTop" class="sitesel" title="Operate another site's page from here" hidden></select>
- <span id="nycTop" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
  <nav><button id="tabChoose" class="tab on">Choose files</button><button id="tabXfer" class="tab">Transfers <span id="badge"></span></button><button id="tabTests" class="tab">Setup</button></nav>
 </header>
 <div id="viaBanner" class="via" hidden></div>
+<div id="topbar">
+ <select id="siteSel" class="tb" title="Operate another site's page from here" hidden></select>
+ <div class="rwrap"><button id="nyc" class="tb" title="Recent receivers">Receiver: checking…</button><div id="rmenu" class="menu" hidden></div></div>
+ <button id="dbtn" class="tb" title="Receiver details: address, folder, shares, keys">Receiver ▾</button>
+ <span style="flex:1"></span>
+ <button id="setupBtn" class="tb" title="Settings, speed tests, updates, restart">Setup</button>
+</div>
+<div id="destwrap">  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
+ <b>Destination</b>
+ <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
+  <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
+  <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
+  <button id="dsave" class="pri" title="Log in to the receiver, check the folder can be written, and save it">Connect</button><button id="dclose">Close</button>
+ </div>
+ <div id="dkey" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
+  <span id="dkeyNote" style="flex:1 1 100%;font-size:13px"></span>
+  <input id="dpass" type="password" autocomplete="off" placeholder="receiver's password" style="flex:1 1 200px">
+  <button id="dkeyGo" class="pri">Copy key and connect</button>
+ </div>
+ <div id="dshares" style="margin:8px 0 4px"></div>
+ <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
+ <div id="dsites" style="margin:8px 0 0"></div>
+ <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+</div></div>
 <main>
  <div id="left">
  <section id="choose">
@@ -2865,30 +2928,6 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 </div></div>
  </div>
  <div id="right">
- <div id="xtop">
-  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px">
-   <select id="siteSel" class="sitesel" title="Operate another site's page from here" hidden></select>
-   <span id="nyc" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
-   <button id="setupBtn" class="small" title="Speed tests and service restart">Setup</button>
-  </div>
-  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
- <b>Destination</b>
- <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
-  <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
-  <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
-  <button id="dsave" class="pri" title="Log in to the receiver, check the folder can be written, and save it">Connect</button><button id="dclose">Close</button>
- </div>
- <div id="dkey" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
-  <span id="dkeyNote" style="flex:1 1 100%;font-size:13px"></span>
-  <input id="dpass" type="password" autocomplete="off" placeholder="receiver's password" style="flex:1 1 200px">
-  <button id="dkeyGo" class="pri">Copy key and connect</button>
- </div>
- <div id="dshares" style="margin:8px 0 4px"></div>
- <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
- <div id="dsites" style="margin:8px 0 0"></div>
- <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
-</div>
- </div>
  <section id="tests" hidden>
   <div class="card" style="padding:14px 16px">
    <b>Transfer settings</b>
@@ -3013,8 +3052,8 @@ let testsOpen=false;
 WIDE.addEventListener('change',()=>showTab('choose'));
 function showTab(n){
  if(WIDE.matches){if(n==='tests')testsOpen=!testsOpen;$('#choose').hidden=false;$('#xfer').hidden=false;$('#tests').hidden=!testsOpen;
-  $('#xtop').hidden=false;$('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
- testsOpen=false;$('#xtop').hidden=n!=='xfer';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
+  $('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
+ testsOpen=false;$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
 $('#tabTests').onclick=()=>{loadSsh();loadKeys();loadSites();loadNet();if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
@@ -3062,7 +3101,7 @@ async function loadSwitcher(){try{const r=await fetch('/api/sites');if(!r.ok)ret
  const here=BASE==='/'?(j.self||j.hostname):decodeURIComponent(BASE.split('/')[2]),hx=byName(here),hereLabel=hx?label(hx):here;
  document.title=hereLabel;$('h1').textContent=hx&&hx.alias?'Send files · '+hx.alias:'Send files';
  const others=j.sites.filter(x=>!x.self);if(!j.sites.length||!others.length&&BASE==='/')return;
- for(const sel of[$('#siteSel'),$('#siteSelTop')]){sel.replaceChildren(...j.sites.map(x=>{const o=el('option',{value:x.self?'/':'/site/'+x.name+'/'},'Site: '+label(x)+(x.self?' (this machine)':''));if(x.name===here)o.selected=true;return o}));
+ for(const sel of[$('#siteSel')]){sel.replaceChildren(...j.sites.map(x=>{const o=el('option',{value:x.self?'/':'/site/'+x.name+'/'},'Site: '+label(x)+(x.self?' (this machine)':''));if(x.name===here)o.selected=true;return o}));
   if(!hx)sel.prepend(el('option',{value:BASE,selected:true},'Site: '+here));
   sel.hidden=false;sel.onchange=()=>{location.href=sel.value}}
  if(BASE!=='/'){const b=$('#viaBanner');b.hidden=false;put(b,'You are operating ',el('b',{},hereLabel),' through '+meLabel+'. ',el('a',{href:'/'},'Back to '+meLabel))}}catch(e){}}
@@ -3248,8 +3287,18 @@ $('#send').onclick=async()=>{const b=$('#send');b.disabled=true;try{const j=awai
 let paused=false,lastStatus=null;
 async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
-$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden){loadMe();loadDestSites();if($('#dhost').value.trim())findShares()}};
-$('#nycTop').onclick=()=>{showTab('xfer');if($('#destbox').hidden)$('#nyc').click()};
+function openDest(show){const b=$('#destbox');b.hidden=show===undefined?!b.hidden:!show;$('#dbtn').classList.toggle('on',!b.hidden);
+ if(!b.hidden){loadMe();loadDestSites();if($('#dhost').value.trim())findShares()}}
+$('#dbtn').onclick=()=>{$('#rmenu').hidden=true;openDest()};
+function renderRecent(){const M=$('#rmenu'),r=(lastStatus&&lastStatus.recent)||[];
+ put(M,el('div',{class:'mh'},r.length?'Recent receivers (pick one to switch)':'No receivers used yet'),
+  ...r.map(x=>el('button',{disabled:x.current,title:x.host+':'+x.folder,onclick:async()=>{M.hidden=true;
+    try{await api('/api/dest',{host:x.host,folder:x.folder});toast('Receiver: '+(x.label||x.host)+' · '+x.folder);$('#dhost').value=x.host;$('#dfolder').value=x.folder;poll()}catch(e){toast(e.message)}}},
+   (x.current?'✓ ':'')+(x.label||x.host),' ',el('small',{},x.folder+(x.label?' · '+x.host:'')))),
+  el('button',{onclick:()=>{M.hidden=true;openDest(true);$('#dhost').focus()}},el('small',{},'Another receiver…')))}
+$('#nyc').onclick=e=>{e.stopPropagation();const M=$('#rmenu');if(M.hidden){renderRecent();M.hidden=false}else M.hidden=true};
+document.addEventListener('click',e=>{if(!$('#rmenu').hidden&&!$('#rmenu').contains(e.target))$('#rmenu').hidden=true});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#rmenu').hidden=true});
 function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
  const cur=$('#dfolder').value.trim().replace(/\/+$/,''),st='font-size:13px;padding:4px 10px;margin:0 6px 6px 0';
  const user=f.host.split('@')[0];
@@ -3269,7 +3318,7 @@ function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();retu
 let findSeq=0;
 async function findShares(){const id=++findSeq;try{const f=await api('/api/remote_shares?host='+encodeURIComponent($('#dhost').value.trim()));if(id===findSeq)showShares(f)}catch(e){if(id===findSeq)$('#dshares').replaceChildren()}}
 $('#dhost').onchange=()=>{if($('#dhost').value.trim())findShares()};
-$('#dclose').onclick=()=>{$('#destbox').hidden=true};
+$('#dclose').onclick=()=>openDest(false);
 $('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Connecting…';$('#dkey').hidden=true;++findSeq;try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});++findSeq;$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Connected and saved: '+j.dest;toast('Destination set');if(j.found)showShares(j.found);else findShares();poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message;
   if(!keyTried&&/Permission denied \(|Host key verification failed/.test(e.message))keySetup()}b.disabled=false;keyTried=false};
 let keyTried=false;   // a save right after copying the key must not start the key setup again (no loops)
@@ -3288,8 +3337,8 @@ async function loadMe(){try{const j=await api('/api/whoami');
   ' · public IP: ',j.public?el('b',{style:'color:var(--fg)'},j.public):'unknown',
   j.public?' (other sites send here via '+(j.user||'user')+'@'+j.public+', with TCP 22 and 5031 forwarded on the router)':'')}catch(e){}}
 function render(s){paused=s.paused;const h=s.health;
- if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host){$('#destbox').hidden=false;loadMe()}else if(!$('#destbox').hidden)findShares()}
- for(const n of[$('#nyc'),$('#nycTop')]){if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent='Receiver: '+(s.dest_label?s.dest_label+' · '+s.folder:s.dest)+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.title=s.dest?'Change destination ('+s.dest+')':'Change destination';n.textContent=s.dest?'Receiver: '+(s.dest_label||s.dest)+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}}
+ if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host){openDest(true)}else if(!$('#destbox').hidden)findShares()}
+ for(const n of[$('#nyc')]){n.title=(s.dest?s.dest+' · ':'')+'click for recent receivers';if(h.ok===null){n.textContent='Receiver: checking… ▾';n.className='tb'}else if(h.ok){n.textContent='● '+(s.dest_label?s.dest_label+' · '+s.folder:s.dest)+(h.free!=null?' · '+fb(h.free)+' free':'')+' ▾';n.className='tb ok'}else{n.textContent=s.dest?'● '+(s.dest_label||s.dest)+' · unreachable ▾':'Receiver: not set ▾';n.className='tb bad'}}
  const c=s.counts;const active=(c.sending||0)+(c.verifying||0),q=c.queued||0,fl=c.failed||0;
  const sp=$('#speed');if(active){sp.hidden=false;sp.textContent=fr(s.speed)}else sp.hidden=true;
  $('#badge').textContent=(active+q+fl)?'('+(active+q)+(fl?' · '+fl+' failed':'')+')':'';
