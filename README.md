@@ -25,6 +25,11 @@ Then, from each machine, set up key login to the other one (needed in each direc
 ssh-copy-id ustv@<other-machine-ip>
 ```
 
+Or skip this: when *Connect* in the page's Receiver box finds that the receiver doesn't accept this machine's
+key yet, it asks for the receiver's password once and copies the key itself (the password is not saved). The
+receiver must still allow password logins at that moment. The box also shows this machine's LAN and public IP
+addresses, so you know what to enter on the other side.
+
 Log out and back in once (drive-mount group). Open `http://<machine-ip>:8080`, click the **Receiver** status, and enter the
 other machine's IP and folder. The install prints a generated page password (stored in `/etc/transfer-ui.env`,
 mode 600); any user name works. Add `--receiver user@ip` to preset the receiver.
@@ -47,6 +52,18 @@ It is safe to run again.
   If a NAS goes offline, its shares show as *not responding* (the page checks with a 3-second limit, so it doesn't
   hang) with a *Force unmount* button. That button works on any SMB/NFS share under `/mnt` or `/media`, including
   ones not added from the page. Shares added from the page can be mounted again with *Mount* once the NAS is back.
+- **Page password:** *Setup* > *Page password* changes it (asks for the current one). It takes effect at once and is
+  kept in `/etc/transfer-ui.env`.
+- **SSH password logins:** normally off (keys only). *Setup* > *SSH password logins* > *Turn on for 5 minutes*
+  allows them just long enough for a new machine to copy its key (ssh-copy-id, or *Connect* on that machine's page);
+  a root systemd timer turns them off again, and the page also checks at start in case the machine rebooted in
+  between. The page refuses a manual *Turn off* if the user has no SSH key yet. It writes `/etc/ssh/sshd_config.d/05-transfer-ui.conf` through the same root helper as the NAS shares.
+  Below it is the list of machines allowed to log in with a key (`~/.ssh/authorized_keys`), with each key's last
+  login time and address, and a *Remove* button (the old list is kept as `authorized_keys.bak`; the last key can't
+  be removed while password logins are off).
+- **Files already on the receiver** are not sent until you choose: the transfers list shows them as *already there*
+  (with the receiver's size and date, and "probably the same file" when both match) with *Skip*, *Replace* and *Keep
+  both* (saves the new copy as `name (2).ext`), and a banner offers the same for all of them at once.
 - **File dates:** received files keep the source's modified date. On SMB shares they also keep its creation date;
   on the receiver's own Linux disks the creation date is the arrival time (Linux can't change it).
 - **Speeds and settings:** the page's *Setup* panel measures link speed, iperf3, source-drive read and receiver write,

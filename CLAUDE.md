@@ -10,13 +10,18 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   drives/NAS, queue, send with bbcp (or rclone), optional move-to-`_Sent` on source and destination subfolder.
   Views: Choose files, Transfers, Setup (settings; tests: link, iperf3, source read, receiver write; restart).
   Receiver and folder are set from the page (the "Receiver" status); the saved choice lives in `<state>.dest` and overrides `--dest` on restart.
+  The Receiver box offers to copy this machine's SSH key when Connect fails with "Permission denied" or an
+  unknown host key (`api_copy_key`: tries the key with StrictHostKeyChecking=accept-new, then one password login
+  via SSH_ASKPASS + SSH_ASKPASS_REQUIRE=force, password only in the env, never argv/logs; appends the key, fixes
+  modes). It also shows this machine's LAN IPs and public IP (Cloudflare `1.1.1.1/cdn-cgi/trace`, cached 10 min).
   The Receiver box lists the receiving machine's mounted CIFS/NFS shares (`findmnt` over SSH) as one-click folders
   and flags Files-app (gvfs) shares as unusable.
   Wide screens (>=1200px) split it: files left, transfers right, no top bar; the receiver status and a small Setup
   toggle (tests, settings, restart) head the right column. Always dark theme.
   Setup has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
   so updates need no sudo: copy the new file into `/opt/transfer` (owned by the admin user) and press Restart.
-  Streams and files-at-once are set in the Setup panel and saved in `<state>.settings` (wins over `--streams/--jobs`).
+  Streams and files-at-once (Setup) and the send bar's optional "move sent files to" folder (one name, "" = don't
+  move; stored per item at queue time; shown in the browser like any folder) are saved in `<state>.settings` (wins over `--streams/--jobs`).
 - `install.sh`: idempotent installer (default role `both`). Builds bbcp from the pinned ICRAR commit.
 - `config/`: sysctl tuning (BBR, fq, 64 MB buffers), polkit rule for udisks, systemd unit template.
 
@@ -34,6 +39,9 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   dropped off and `ls /mnt` hung on both machines.
   No `x-systemd.automount` (autofs is hidden from the page). gvfs (Files-app) mounts don't work with bbcp.
 - Page password comes from `$TRANSFER_UI_PASSWORD` (`/etc/transfer-ui.env`, mode 600), not argv.
+  Setup > Page password changes it (current password required; helper `uipass` gets the new one as JSON on stdin and
+  rewrites only that line; the page switches in memory at once). Allowed: 8-128 printable ASCII, no quotes or
+  backslash, no edge spaces, so systemd's EnvironmentFile reads it back unchanged (verified with systemd-run).
 - Names used in docs: "sender" and "receiver", not city names.
 
 ## bbcp facts (verified on 24.04 / GCC 13, ICRAR fork commit eaa53b6, version 17.12.00.00.0)
@@ -54,6 +62,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 - Dates: after the final rename the page sets the source's modified time (`touch`) and, on SMB receivers only,
   its creation time (`user.cifs.creationtime` xattr; source btime via `stat -c %.9W`). Must be after the rename:
   renaming on the Synology share reset mtime. ext4/exFAT receivers can't take a creation time. Verified 2026-12-11.
+- Existing destination files: `check_conflicts` (background, one ssh call, NUL-separated paths on stdin) after
+  queueing and `remote_existing` again in `transfer()` before sending; a hit sets status `exists` (+`conflict`), and
+  `resolve`/`resolve_all` set `on_conflict` = replace (`mv -fT`) or keep ("name (2).ext"), or status `skipped`.
+  A file that appears between the check and the rename is kept under a new name, never overwritten.
 - The page accepts a nonzero exit from the tool only if remote size matches and local and remote sha256 match.
 
 ## Network gotchas found in testing
@@ -70,10 +82,21 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 ## Test results so far (LAN bench)
 - Single 30 GB file from a Samsung T7 to the receiver's NVMe over the direct 10G link: about 3.5 to 4 Gbps. Not yet
   split into network, drive-read and disk-write ceilings (use Setup > Speed tests). Not yet tested over the real WAN.
+- 2026-12-11: fresh Ubuntu 24.04 install with `install.sh` (user ustv) on an offsite machine behind a 1 Gb internet
+  link worked, and it sent to a LAN machine through NAT (router forwards TCP 22 and 5031 only; receiver set to
+  `ustv@<public-ip>`). Key added with ssh-copy-id, then password logins turned off on the receiver. 1 Gb caps at about
+  0.94 Gbps, so this did not test the 3 Gbps target.
 
 ## Open items
-- Real WAN test (65 to 80 ms): confirm BBR and buffers, raise `--streams` if below 3 Gbps, check shared uplink.
-- Run `install.sh` on a fresh Ubuntu machine (only dry-run and syntax checked so far).
+- Real WAN test at 10G (65 to 80 ms): confirm BBR and buffers, raise `--streams` if below 3 Gbps, check shared uplink.
+- Both LAN machines allowed SSH password logins (no fail2ban). Turn them off on any machine whose port 22 is forwarded:
+  Setup > SSH password logins, normally off; "Turn on for 5 minutes" (helper `sshpw on` writes `# expires <unix>` and
+  starts transient root timer `transfer-ui-sshpw-off` running `sshpw expire` = forced off; the page runs the same check
+  at start for reboots). Helper `sshpw status|on|off|expire` writes `sshd_config.d/05-transfer-ui.conf`, which wins
+  because sshd takes the first value and the Include is at the top; checked with `sshd -t`, rolled back on failure;
+  "off" refused when the user has no authorized key). Setup also lists `~/.ssh/authorized_keys` (no root needed: the
+  page user owns it) with SHA256 fingerprints and last login from `journalctl -u ssh` (user is in adm), and removes
+  keys by fingerprint (backup `.bak`, atomic replace; last key refused unless password logins are known to be on).
 - Optional: two-way/multi-sender section in the setup doc; multi-destination dropdown; per-sender landing folders
   when several senders write to one receiver; `watch_and_send.py` (old folder watcher) is superseded and not in the repo.
 - GitHub: repo `sissylettice/bbcp_transfer_ui`; no license file yet.

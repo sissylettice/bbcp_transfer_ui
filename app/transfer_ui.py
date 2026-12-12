@@ -17,7 +17,10 @@ What it does
     (<dest>/.incoming/<id>.part), size-checked, then renamed into place. Files
     therefore appear in their final location only when complete, and odd file
     names (spaces, accents) are handled by the remote rename, not by bbcp.
-  * Optionally moves sent source files into a "_Sent" folder on the same drive.
+  * Optionally moves sent source files into a folder (e.g. "_Sent") at the top of the same drive: type
+    its name in the send bar; empty means leave them in place. The name is remembered.
+  * A file that is already at its destination on the receiver is held, not sent (checked when
+    queued and again just before sending); the page asks: Skip, Replace, or Keep both ("name (2).ext").
 
 Plugging in drives on a headless server
   The page lists plugged-in USB/removable drives that are not mounted yet and has a
@@ -67,14 +70,16 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", ".snapshots", "$RECYCLE.BIN",
-             "System Volume Information", "lost+found", "_Sent"}
+             "System Volume Information", "lost+found"}
 TEMP_SUFFIXES = (".part", ".tmp", ".crdownload", ".partial", ".filepart")
 PSEUDO_FS = {"tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "overlay", "squashfs",
              "devpts", "securityfs", "debugfs", "tracefs", "fusectl", "configfs", "pstore",
@@ -292,6 +297,25 @@ def expand(paths, limit=None):
     return out, truncated
 
 
+def clean_sent_dir(name):
+    """The folder sent source files are moved into, at the top of their drive: one plain folder name, or "" (off)."""
+    name = str(name or "").strip()
+    if not name:
+        return ""                           # empty: don't move sent files
+    if name in (".", "..") or len(name) > 64 or any(c in name for c in "/\\\0\n\r"):
+        raise ValueError("move sent files to: give one folder name (no / or \\, up to 64 characters), e.g. _Sent, "
+                         "or leave it empty")
+    return name
+
+
+def save_settings():
+    try:
+        with open(CFG.state + ".settings", "w") as f:
+            json.dump({"streams": CFG.streams, "jobs": CFG.jobs, "sent_dir": CFG.sent_dir}, f)
+    except OSError:
+        log.warning("could not save settings to %s.settings", CFG.state)
+
+
 def clean_subfolder(s):
     parts = [re.sub(r"[^\w .()\-]", "_", p).strip() for p in (s or "").replace("\\", "/").split("/")]
     return "/".join(p for p in parts if p and p not in (".", ".."))
@@ -502,38 +526,165 @@ def _unhex(s):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
 
 
+NET_TYPES_SH = "cifs|smb3|nfs|nfs4"
+# Runs on the receiver. One line per mount: TARGET SOURCE FSTYPE FREE_BYTES w|r  (or "dead -" when it doesn't answer
+# within 3 s). Network shares anywhere, plus other mounts under /media, /run/media and /mnt (plugged-in drives, disks).
+# Free space and the write check are done per mount with a time limit: on a share whose server is gone they would
+# hang (findmnt's own AVAIL column too), and with them the whole list.
+REMOTE_MOUNTS_SH = r"""findmnt -rn -o TARGET,SOURCE,FSTYPE | while read -r t s f; do
+ case "$f" in NETTYPES) ;; autofs|tmpfs|squashfs|proc|sysfs|fuse.gvfsd-fuse|fuse.portal) continue;;
+  *) case "$t" in /media/*|/run/media/*|/mnt/*) ;; *) continue;; esac;; esac
+ r=$(timeout -s KILL 3 sh -c 'a=$(stat -f -c "%a %S" "$1") || exit 1; [ -w "$1" ] && w=w || w=r; echo "$a $w"' _ "$(printf '%b' "$t")" 2>/dev/null) && set -- $r && [ $# = 3 ] && echo "$t $s $f $(($1*$2)) $3" || echo "$t $s $f dead -"
+done; echo ---; ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true""".replace("NETTYPES", NET_TYPES_SH)
+
+
 def remote_shares(host):
-    """Network shares mounted on the receiver (CIFS/NFS), offered as destination folders.
+    """Network shares (CIFS/NFS) and drives mounted on the receiver, offered as destination folders.
     Shares opened in the Files app (gvfs) are listed separately: bbcp cannot write to them."""
     host = norm_host(host)
-    # Free space per share with a 3 s limit each: findmnt's own AVAIL column would hang on a share whose
-    # server is gone, and so would the whole list. A share that doesn't answer is reported as "dead".
-    script = ("findmnt -rn -t cifs,smb3,nfs,nfs4 -o TARGET,SOURCE,FSTYPE | while read -r t s f; do "
-              "a=$(timeout -s KILL 3 stat -f -c '%a*%S' \"$(printf '%b' \"$t\")\" 2>/dev/null) "
-              "&& echo \"$t $s $f $((a))\" || echo \"$t $s $f dead\"; done; echo ---; "
-              "ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true")
     try:
-        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host, script],
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host, REMOTE_MOUNTS_SH],
                            capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
         raise ValueError("timed out connecting to " + host)
     if r.returncode != 0:
         raise ValueError((r.stderr.strip() or "cannot reach receiver")[-300:])
     mounts, _, gv = r.stdout.partition("---")
-    shares = []
+    shares, drives = [], []
     for line in mounts.splitlines():
         p = line.split()
-        if len(p) < 3:
+        if len(p) < 5:
             continue
-        dead = len(p) > 3 and p[3] == "dead"
+        dead = p[3] == "dead"
         try:
-            free = int(p[3]) if len(p) > 3 and not dead else None
+            free = None if dead else int(p[3])
         except ValueError:
             free = None
-        shares.append({"path": _unhex(p[0]), "source": _unhex(p[1]), "fstype": p[2], "free": free,
-                       "dead": dead})
+        m = {"path": _unhex(p[0]), "source": _unhex(p[1]), "fstype": p[2], "free": free, "dead": dead,
+             "writable": p[4] == "w"}
+        (shares if p[2] in NET_TYPES_SH.split("|") else drives).append(m)
     gvfs = [ln.rstrip("/") for ln in gv.splitlines() if ln.strip()]
-    return {"host": host, "shares": shares, "gvfs": gvfs}
+    return {"host": host, "shares": shares, "drives": drives, "gvfs": gvfs}
+
+
+# --------------------------------------------- this machine's addresses, SSH key setup
+PUBIP = {"ip": None, "t": 0.0}
+PUBIP_LOCK = threading.Lock()
+
+
+def public_ip():
+    """This site's public IPv4 address, from Cloudflare's trace page; looked up at most every 10 minutes."""
+    with PUBIP_LOCK:
+        if time.time() - PUBIP["t"] < 600:
+            return PUBIP["ip"]
+        PUBIP["t"] = time.time()
+    ip = None
+    try:
+        with urllib.request.urlopen("https://1.1.1.1/cdn-cgi/trace", timeout=4) as r:
+            for ln in r.read(4096).decode("ascii", "replace").splitlines():
+                if ln.startswith("ip="):
+                    ip = ln[3:].strip()
+    except Exception:  # noqa: BLE001  (offline, blocked: just don't show it)
+        pass
+    PUBIP["ip"] = ip
+    return ip
+
+
+def api_whoami():
+    lan = []
+    try:
+        r = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True,
+                           text=True, timeout=5)
+        for ln in r.stdout.splitlines():
+            p = ln.split()
+            if len(p) > 3:
+                lan.append({"iface": p[1], "ip": p[3].split("/")[0]})
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {"hostname": socket.gethostname(), "lan": lan, "public": public_ip(), "user": CFG.ssh_user or
+            os.environ.get("USER", "")}
+
+
+def my_pubkey():
+    key = os.path.expanduser("~/.ssh/id_ed25519")
+    if not os.path.exists(key):
+        os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True, timeout=30,
+                       capture_output=True)
+    if not os.path.exists(key + ".pub"):
+        r = subprocess.run(["ssh-keygen", "-y", "-f", key], capture_output=True, text=True, timeout=10, check=True)
+        with open(key + ".pub", "w") as f:
+            f.write(r.stdout)
+    with open(key + ".pub") as f:
+        pub = f.read().strip()
+    if not re.match(r"^ssh-ed25519 [A-Za-z0-9+/=]+( [^\n]*)?$", pub):
+        raise ValueError("this machine's SSH key (~/.ssh/id_ed25519.pub) looks wrong")
+    return pub
+
+
+def api_copy_key(body):
+    """Let this machine log in to the receiver with its SSH key, like ssh-copy-id.
+    First tries the key alone (saving the receiver's host key if it is new). If that isn't enough, logs in once
+    with the receiver's password, given to ssh through SSH_ASKPASS in the environment (never argv, never saved),
+    and appends this machine's public key to the receiver's ~/.ssh/authorized_keys."""
+    host = norm_host(body.get("host", ""))
+    password = str(body.get("password", ""))
+    base = ["ssh", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
+
+    def try_key():
+        return subprocess.run(base + ["-o", "BatchMode=yes", host, "true"], capture_output=True, text=True,
+                              timeout=20, stdin=subprocess.DEVNULL)
+    try:
+        r = try_key()
+    except subprocess.TimeoutExpired:
+        raise ValueError("timed out connecting to " + host)
+    if r.returncode == 0:
+        return {"ok": True, "message": "Key login to the receiver already works"}
+    err = r.stderr
+    if "IDENTIFICATION HAS CHANGED" in err:
+        raise ValueError(f"the receiver's host key has changed since this machine last connected (reinstalled? "
+                         f"or a different machine at that address). If expected, remove the old key here with: "
+                         f"ssh-keygen -R {host.rpartition('@')[2]}")
+    if "Permission denied" not in err:
+        raise ValueError((err.strip() or "cannot reach " + host)[-300:])
+    if "password" not in err and "keyboard-interactive" not in err:
+        raise ValueError("the receiver only accepts SSH keys (password logins are off there). On the receiver, "
+                         "turn on Setup > SSH password logins for a moment, or add this machine's key by hand")
+    if not password:
+        return {"ok": False, "need_password": True, "key": my_pubkey()}
+    if len(password) > 256 or any(c in password for c in "\r\n\0"):
+        raise ValueError("password: one line")
+    pub = my_pubkey()
+    q = shlex.quote(pub)
+    # chmod: sshd ignores an authorized_keys (or ~/.ssh) that group or others can write to
+    remote = ("umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
+              "chmod go-w ~ ~/.ssh ~/.ssh/authorized_keys && "
+              "if [ -s ~/.ssh/authorized_keys ] && [ -n \"$(tail -c1 ~/.ssh/authorized_keys)\" ]; then "
+              "echo >> ~/.ssh/authorized_keys; fi && "
+              f"{{ grep -qxF {q} ~/.ssh/authorized_keys || printf '%s\\n' {q} >> ~/.ssh/authorized_keys; }}")
+    d = tempfile.mkdtemp(prefix="tui-askpass-")
+    try:
+        ask = os.path.join(d, "askpass")
+        with open(os.open(ask, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "w") as f:
+            f.write('#!/bin/sh\nprintf \'%s\\n\' "$TUI_SSH_PW"\n')
+        env = dict(os.environ, SSH_ASKPASS=ask, SSH_ASKPASS_REQUIRE="force", TUI_SSH_PW=password)
+        env.setdefault("DISPLAY", ":0")
+        r = subprocess.run(base + ["-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
+                                   "-o", "PreferredAuthentications=password,keyboard-interactive",
+                                   "-o", "NumberOfPasswordPrompts=1", host, remote],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        raise ValueError("timed out logging in to " + host)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    if r.returncode != 0:
+        if "Permission denied" in r.stderr:
+            raise ValueError("wrong password (or that user may not log in with a password)")
+        raise ValueError((r.stderr.strip() or "could not add the key")[-300:])
+    if try_key().returncode != 0:
+        raise ValueError("the key was added but key login still fails (check permissions of ~/.ssh on the receiver)")
+    log.info("SSH key of this machine added on %s", host)
+    return {"ok": True, "message": "SSH key copied; this machine now logs in to the receiver without a password"}
 
 
 def api_dest(body):
@@ -556,7 +707,11 @@ def api_dest(body):
     except subprocess.TimeoutExpired:
         raise ValueError("timed out connecting to " + host)
     if r.returncode != 0:
-        raise ValueError((r.stderr.strip() or "cannot reach receiver or write to that folder")[-300:])
+        err = r.stderr.strip()
+        if r.returncode == 255 or "Permission denied (" in err or "Host key verification failed" in err:
+            raise ValueError((err or "cannot reach receiver")[-300:])      # ssh itself failed: login / network
+        raise ValueError(f"logged in, but cannot use the folder {folder} on the receiver: "
+                         + (err or "write test failed")[-250:])
     with LOCK:
         CFG.host, CFG.remote_root = host, folder
         CFG.dest = f"{host}:{folder}"
@@ -776,6 +931,137 @@ def api_shares(action, body):
     return {"ok": True, "message": {"mount": "Mounted", "unmount": "Unmounted", "remove": "Removed"}[action]}
 
 
+# ------------------------------------------------------ SSH password logins (via root helper)
+def ssh_window_check():
+    """At start: if a 5-minute password window ended while the machine was off or the timer was lost, close it."""
+    time.sleep(10)
+    if not os.path.exists(NETMOUNT):
+        return
+    try:
+        st = netmount(["sshpw", "status"], timeout=30)
+        if st.get("passwords") and st.get("expires") and st["expires"] <= st.get("now", time.time()):
+            netmount(["sshpw", "expire"], timeout=60)
+            log.warning("SSH password logins were still on after their 5 minutes ended; turned them off")
+    except ValueError:
+        pass                    # helper from before this feature, or no sudo rule: nothing to check
+
+
+def api_ssh(body=None):
+    def call(args, timeout):
+        try:
+            return netmount(args, timeout=timeout)
+        except ValueError as e:
+            if str(e).startswith("usage:"):     # helper from before this feature
+                raise ValueError("needs the updated helper on this machine (run install.sh again)")
+            raise
+    if body is None:
+        return call(["sshpw", "status"], 30)
+    on = bool(body.get("passwords"))
+    res = call(["sshpw", "on" if on else "off"], 60)
+    log.warning("SSH password logins turned %s from the page", "on" if on else "off")
+    return res
+
+
+# ------------------------------------------------------------------ page password
+def api_uipass(body):
+    cur, new = str(body.get("current", "")), str(body.get("new", ""))
+    if CFG.password and not hmac.compare_digest(cur, CFG.password):
+        raise ValueError("the current password is wrong")
+    try:
+        netmount(["uipass"], {"password": new}, timeout=30)
+    except ValueError as e:
+        if str(e).startswith("usage:"):
+            raise ValueError("needs the updated helper on this machine (run install.sh again)")
+        raise
+    CFG.password = new          # takes effect at once; the file keeps it for the next start
+    log.warning("page password changed from the page")
+    return {"ok": True}
+
+
+# ------------------------------------- machines allowed to log in here (~/.ssh/authorized_keys)
+AUTH_KEYS = os.path.expanduser("~/.ssh/authorized_keys")
+AK_RE = re.compile(r"(?:^|\s)(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp(?:256|384|521)|"
+                   r"sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+([A-Za-z0-9+/]+={0,3})"
+                   r"(?:\s+(.*))?$")
+LOGIN_RE = re.compile(r"^(\d+)\.\d+ .*Accepted publickey for (\S+) from (\S+) port \d+ ssh2: \S+ (SHA256:\S+)")
+
+
+def key_fp(line):
+    """OpenSSH-style SHA256 fingerprint of an authorized_keys line, or None if it holds no key."""
+    m = AK_RE.search(line.strip())
+    if not m:
+        return None
+    try:
+        blob = base64.b64decode(m.group(2), validate=True)
+    except ValueError:
+        return None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def last_logins():
+    """{fingerprint: (unix time, from ip)} of the latest SSH key login as this user, from the journal
+    (readable when the user is in the adm group, as Ubuntu's first user is)."""
+    out, me = {}, os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+    try:
+        r = subprocess.run(["journalctl", "-u", "ssh", "--since", "-90d", "--no-pager", "-o", "short-unix",
+                            "-g", "Accepted publickey"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for ln in r.stdout.splitlines():
+        m = LOGIN_RE.match(ln)
+        if m and m.group(2) == me:
+            out[m.group(4)] = (int(m.group(1)), m.group(3))
+    return out
+
+
+def read_auth_keys():
+    try:
+        with open(AUTH_KEYS) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def api_authkeys():
+    seen = last_logins()
+    keys = []
+    for ln in read_auth_keys():
+        fp = key_fp(ln)
+        if not fp or any(k["fp"] == fp for k in keys):
+            continue
+        m = AK_RE.search(ln.strip())
+        t, ip = seen.get(fp, (None, None))
+        keys.append({"fp": fp, "type": m.group(1), "label": (m.group(3) or "").strip(),
+                     "restricted": bool(ln[:m.start()].strip()), "last": t, "from": ip})
+    return {"keys": keys, "user": os.environ.get("USER", ""), "file": AUTH_KEYS}
+
+
+def api_authkeys_remove(body):
+    fp = str(body.get("fp", ""))
+    lines = read_auth_keys()
+    keep = [ln for ln in lines if key_fp(ln) != fp]
+    if len(keep) == len(lines):
+        raise ValueError("that key is not in the list any more")
+    if not any(key_fp(ln) for ln in keep):
+        try:
+            pw = api_ssh().get("passwords")
+        except ValueError:
+            pw = None
+        if pw is not True:
+            raise ValueError("this is the last key and SSH password logins are off (or unknown), so nobody "
+                             "could log in to this machine over SSH any more. Add another key first, or turn "
+                             "password logins on.")
+    with LOCK:
+        shutil.copy2(AUTH_KEYS, AUTH_KEYS + ".bak")          # one step back, by hand if needed
+        tmp = AUTH_KEYS + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(keep) + ("\n" if keep else ""))
+        os.replace(tmp, AUTH_KEYS)
+    log.warning("SSH key %s removed from %s from the page", fp, AUTH_KEYS)
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ queue state
 def save_state():
     with LOCK:
@@ -874,21 +1160,73 @@ SET_BTIME_PY = ("import os,struct,sys;os.setxattr(sys.argv[1],'user.cifs.creatio
                 "struct.pack('<Q',int((float(sys.argv[2])+11644473600)*10**7)))")
 
 
+def target_of(it):
+    sub = it.get("subfolder", "")
+    return f"{CFG.remote_root}/{sub + '/' if sub else ''}{it['rel']}"
+
+
+def remote_existing(paths):
+    """{path: (size, mtime)} for those of <paths> already on the receiver, in one ssh call (paths go in on stdin,
+    NUL-separated, so any file name works). None if the receiver couldn't be asked."""
+    if not paths:
+        return {}
+    script = ("while IFS= read -r -d '' p; do [ -e \"$p\" ] && "
+              "printf '%s %s\\0' \"$(stat -c '%s %Y' -- \"$p\")\" \"$p\"; done; true")
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, CFG.host, script], input="\0".join(paths) + "\0",
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for rec in r.stdout.split("\0"):
+        p = rec.split(" ", 2)
+        if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
+            out[p[2]] = (int(p[0]), int(p[1]))
+    return out
+
+
+def hold_existing(it, info):
+    """Don't send: the file is already on the receiver. The user picks Skip, Replace or Keep both."""
+    set_item(it, status="exists", conflict={"size": info[0], "mtime": info[1], "path": target_of(it)},
+             pct=0, speed=0)
+    log.info("%s is already on the receiver; waiting for a choice", it["rel"])
+
+
+def check_conflicts(ids):
+    """Right after queueing: which of these files are already at their destination? (background)"""
+    with LOCK:
+        todo = [i for i in ITEMS if i["id"] in ids and i["status"] == "queued" and not i.get("on_conflict")]
+        targets = {i["id"]: target_of(i) for i in todo}
+    found = remote_existing(sorted(set(targets.values()))) if todo else {}
+    if not found:
+        return
+    with LOCK:
+        for i in todo:
+            if i["status"] == "queued" and not i.get("on_conflict") and targets[i["id"]] in found:
+                hold_existing(i, found[targets[i["id"]]])
+
+
 def finish_remote_move(it, tmp):
     """Rename the finished file into place, then give it the source's dates. Dates are set after the rename
     (renaming on an SMB share resets the modified date) and failures are ignored. The creation date can only be
     set on SMB shares (stat -f type fe534d42/ff534d42); Linux disks always keep the arrival time."""
     q = shlex.quote
-    sub = it.get("subfolder", "")
-    target = f"{CFG.remote_root}/{sub + '/' if sub else ''}{it['rel']}"
+    target = target_of(it)
     dates = f'touch -c -m -d @{it["mtime"]:.6f} -- "$t" 2>/dev/null; '
     bt = birth_time(it["src"])
     if bt:
         dates += (f'case $(stat -f -c %t -- "$t") in fe534d42|ff534d42) '
                   f'python3 -I -c {q(SET_BTIME_PY)} "$t" {bt:.6f} 2>/dev/null;; esac; ')
-    cmd = (f"mkdir -p {q(os.path.dirname(target))} && t={q(target)} && "
-           f'if [ -e "$t" ]; then t="$t.$(date +%s)"; fi && mv -- {q(tmp)} "$t" || exit 1; '
-           f'{dates}echo "$t"')
+    if it.get("on_conflict") == "replace":
+        place = f'mv -fT -- {q(tmp)} "$t" || exit 1; '
+    else:   # keep both (chosen, or the file appeared after the last check): "name (2).ext", "name (3).ext", ...
+        place = ('if [ -e "$t" ]; then d=$(dirname -- "$t"); b=$(basename -- "$t"); '
+                 'case "$b" in ?*.*) n="${b%.*}"; e=".${b##*.}";; *) n="$b"; e="";; esac; k=2; '
+                 'while [ -e "$d/$n ($k)$e" ]; do k=$((k+1)); done; t="$d/$n ($k)$e"; fi; '
+                 f'mv -- {q(tmp)} "$t" || exit 1; ')
+    cmd = f"mkdir -p {q(os.path.dirname(target))} && t={q(target)} || exit 1; {place}{dates}echo \"$t\""
     r = ssh(cmd)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "remote rename failed")
@@ -899,7 +1237,8 @@ def move_source(it):
     st = os.stat(it["src"])
     if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > 1:
         raise RuntimeError("source changed during transfer; left in place")
-    target = os.path.join(it["root"], "_Sent", os.path.relpath(it["src"], it["root"]))
+    sent = it.get("sent_dir") or CFG.sent_dir           # the name in force when the file was queued
+    target = os.path.join(it["root"], sent, os.path.relpath(it["src"], it["root"]))
     os.makedirs(os.path.dirname(target), exist_ok=True)
     if os.path.exists(target):
         base, ext = os.path.splitext(target)
@@ -982,6 +1321,10 @@ def transfer(it):
         return fail(it, f"source unavailable: {e}")
     if st.st_size != it["size"] or abs(st.st_mtime - it["mtime"]) > 1:
         return fail(it, "source changed since it was queued")
+    if not it.get("on_conflict"):       # last check before sending: is it already there?
+        found = remote_existing([target_of(it)])
+        if found and target_of(it) in found:
+            return hold_existing(it, found[target_of(it)])
     inc = f"{CFG.remote_root}/.incoming"
     err = ensure_remote_dir(inc)
     if err:
@@ -1079,15 +1422,18 @@ def api_status():
             elif i["status"] in SORT_ACTIVE:
                 done_bytes += i["size"] * i.get("pct", 0) / 100.0
                 speed += i.get("speed", 0)
-        active = [i for i in ITEMS if i["status"] in SORT_ACTIVE]
-        failed = [i for i in ITEMS if i["status"] == "failed"][:200]
-        queued = [i for i in ITEMS if i["status"] == "queued"][:100]
-        finished = [i for i in ITEMS if i["status"] in ("done", "cancelled")][-50:]
-        pub = lambda l: [{k: v for k, v in i.items() if not k.startswith("_")} for i in l]  # noqa: E731
+        # Which items to send is capped per kind (a big queue stays light); they are listed in the order they
+        # were added, so a file keeps its place when it starts, finishes, fails or is retried.
+        show = {id(i) for i in ITEMS if i["status"] in SORT_ACTIVE}
+        show.update(id(i) for i in [i for i in ITEMS if i["status"] in ("failed", "exists")][:300])
+        show.update(id(i) for i in [i for i in ITEMS if i["status"] == "queued"][:100])
+        show.update(id(i) for i in [i for i in ITEMS if i["status"] in ("done", "cancelled", "skipped")][-50:])
+        items = [{k: v for k, v in i.items() if not k.startswith("_")} for i in ITEMS if id(i) in show]
         return {"paused": CFG.paused, "streams": CFG.streams, "jobs": CFG.jobs, "counts": counts,
+                "sent_dir": CFG.sent_dir,
                 "speed": speed, "done_bytes": done_bytes, "total_bytes": total_bytes,
                 "health": HEALTH, "started": STARTED, "dest": CFG.dest, "host": CFG.host, "folder": CFG.remote_root,
-                "items": pub(active) + pub(failed) + pub(queued) + pub(finished)}
+                "items": items}
 
 
 def api_restart(body):
@@ -1105,25 +1451,34 @@ def api_restart(body):
     return {"ok": True, "active": active}
 
 
-def api_queue(paths, subfolder, move_src):
+def api_queue(paths, subfolder, sent_dir=""):
     if not CFG.host:
         raise ValueError("set the receiver first (click the Receiver status above Transfers)")
+    sent = clean_sent_dir(sent_dir)            # "" = leave sent files where they are
     files, truncated = expand(paths)
     sub = clean_subfolder(subfolder)
+    if sent != CFG.sent_dir:
+        CFG.sent_dir = sent
+        save_settings()
     added = skipped = 0
+    new_ids = set()
     with LOCK:
-        have = {(i["src"], i["size"], i["mtime"]) for i in ITEMS if i["status"] not in ("failed", "cancelled")}
+        have = {(i["src"], i["size"], i["mtime"]) for i in ITEMS
+                if i["status"] not in ("failed", "cancelled", "skipped")}
         for f in files:
             key = (f["src"], f["size"], f["mtime"])
             if key in have:
                 skipped += 1
                 continue
             have.add(key)
-            ITEMS.append({"id": uuid.uuid4().hex[:12], "src": f["src"], "root": f["root"], "rel": f["rel"],
+            new_ids.add(uid := uuid.uuid4().hex[:12])
+            ITEMS.append({"id": uid, "src": f["src"], "root": f["root"], "rel": f["rel"],
                           "size": f["size"], "mtime": f["mtime"], "subfolder": sub, "status": "queued",
-                          "pct": 0, "speed": 0, "move_source": bool(move_src), "added": time.time()})
+                          "pct": 0, "speed": 0, "move_source": bool(sent), "sent_dir": sent,
+                          "added": time.time()})
             added += 1
     save_state()
+    threading.Thread(target=check_conflicts, args=(new_ids,), daemon=True).start()
     return {"added": added, "skipped": skipped, "bytes": sum(f["size"] for f in files)}
 
 
@@ -1140,18 +1495,30 @@ def api_action(action, body):
         elif action == "settings":
             CFG.streams = max(1, min(64, int(body.get("streams", CFG.streams))))
             CFG.jobs = max(1, min(8, int(body.get("jobs", CFG.jobs))))
-            try:
-                with open(CFG.state + ".settings", "w") as f:
-                    json.dump({"streams": CFG.streams, "jobs": CFG.jobs}, f)
-            except OSError:
-                log.warning("could not save settings to %s.settings", CFG.state)
+            if "sent_dir" in body:
+                CFG.sent_dir = clean_sent_dir(body["sent_dir"])
+            save_settings()
         elif action == "clear":
-            ITEMS[:] = [i for i in ITEMS if i["status"] not in ("done", "cancelled")]
+            ITEMS[:] = [i for i in ITEMS if i["status"] not in ("done", "cancelled", "skipped")]
+        elif action in ("resolve", "resolve_all"):
+            choice = body.get("choice")
+            if choice not in ("skip", "replace", "keep"):
+                raise ValueError("choice must be skip, replace or keep")
+            its = [i for i in ITEMS if i["status"] == "exists"] if action == "resolve_all" else [find_item(body.get("id"))]
+            for it in its:
+                if not it or it["status"] != "exists":
+                    raise ValueError("that file is not waiting for a choice")
+                if choice == "skip":
+                    it.update(status="skipped", finished=time.time())
+                else:
+                    it.update(status="queued", on_conflict=choice, error="")
+        elif action == "clear_completed":
+            ITEMS[:] = [i for i in ITEMS if i["status"] != "done"]
         elif action == "remove":
             it = find_item(body.get("id"))
             if not it:
                 raise KeyError("no such item")
-            if it["status"] not in ("cancelled", "failed", "done"):
+            if it["status"] not in ("cancelled", "failed", "done", "skipped", "exists"):
                 raise ValueError("cancel it first")
             ITEMS.remove(it)
         elif action in ("cancel", "retry"):
@@ -1166,8 +1533,8 @@ def api_action(action, body):
                     proc = it.get("_proc")
                     if proc:
                         stop_tool(proc)
-            elif it["status"] in ("failed", "cancelled"):
-                it.update(status="queued", error="", pct=0, speed=0, _cancel=False)
+            elif it["status"] in ("failed", "cancelled", "skipped"):
+                it.update(status="queued", error="", pct=0, speed=0, _cancel=False, on_conflict=None)
         elif action == "retry_failed":
             for it in ITEMS:
                 if it["status"] == "failed":
@@ -1232,6 +1599,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"shares": list_shares(), "available": os.path.exists(NETMOUNT)})
             if u.path == "/api/status":
                 return self._send(200, api_status())
+            if u.path == "/api/authkeys":
+                return self._send(200, api_authkeys())
+            if u.path == "/api/whoami":
+                return self._send(200, api_whoami())
+            if u.path == "/api/ssh":
+                try:
+                    return self._send(200, api_ssh())
+                except ValueError as e:
+                    return self._send(200, {"error": str(e)})
             return self._send(404, {"error": "not found"})
         except PermissionError as e:
             return self._send(403, {"error": str(e)})
@@ -1256,11 +1632,19 @@ class Handler(BaseHTTPRequestHandler):
                                         "truncated": trunc})
             if path == "/api/queue":
                 return self._send(200, api_queue(body.get("paths", []), body.get("subfolder", ""),
-                                                 body.get("move_source", False)))
+                                                 body.get("sent_dir", "")))
             if path == "/api/test":
                 return self._send(200, api_test(body))
+            if path == "/api/ssh":
+                return self._send(200, api_ssh(body))
             if path == "/api/restart":
                 return self._send(200, api_restart(body))
+            if path == "/api/uipass":
+                return self._send(200, api_uipass(body))
+            if path == "/api/authkeys_remove":
+                return self._send(200, api_authkeys_remove(body))
+            if path == "/api/copy_key":
+                return self._send(200, api_copy_key(body))
             if path == "/api/dest":
                 return self._send(200, api_dest(body))
             if path == "/api/mount":
@@ -1270,7 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/share_"):
                 return self._send(200, api_shares(path[len("/api/share_"):], body))
             if path.startswith("/api/") and path[5:] in (
-                    "pause", "resume", "settings", "clear", "cancel", "retry", "retry_failed", "remove"):
+                    "pause", "resume", "settings", "clear", "clear_completed", "cancel", "retry", "retry_failed",
+                    "remove", "resolve", "resolve_all"):
                 return self._send(200, api_action(path[5:], body))
             return self._send(404, {"error": "not found"})
         except PermissionError as e:
@@ -1314,6 +1699,9 @@ input[type=text],input[type=password],select{font:inherit;padding:8px 10px;borde
 .row .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .nm.dir{color:var(--acc);cursor:pointer;font-weight:500}
 .row .meta{color:var(--mut);font-size:13px;white-space:nowrap}
+.sorth{cursor:pointer;user-select:none}.sorth:hover{color:var(--fg)}.sorth.on{color:var(--acc)}
+.row .sz{width:72px;text-align:right}.row .sp{width:86px;text-align:right}.row .dt{width:150px;text-align:right}
+@media(max-width:560px){.row .dt,.row .sp{display:none}}
 input[type=checkbox]{width:18px;height:18px}
 #bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px;box-shadow:0 -4px 16px rgba(0,0,0,.08)}
 #bar .in{max-width:1000px;margin:0 auto}
@@ -1323,6 +1711,9 @@ input[type=checkbox]{width:18px;height:18px}
 .it{padding:12px;border-bottom:1px solid var(--line)}.it:last-child{border-bottom:0}
 .it .top{display:flex;gap:10px;align-items:center}.it .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.st.exists{color:var(--warn)}.st.skipped{color:var(--mut)}
+.conflicts{border:1px solid var(--warn);border-radius:10px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.conflicts b{flex:1 1 100%;color:var(--warn);font-weight:500}
 .st.sending,.st.verifying{color:var(--acc)}.st.done{color:var(--ok)}.st.failed{color:var(--bad)}
 .barbg{height:6px;background:var(--bg);border-radius:4px;margin-top:8px;overflow:hidden}.barfg{height:100%;background:var(--acc);width:0}
 .err{color:var(--bad);font-size:13px;margin-top:4px}.note{color:var(--warn);font-size:13px;margin-top:4px}
@@ -1378,8 +1769,8 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <div><b id="selInfo"></b> <a id="selToggle" style="color:var(--acc);cursor:pointer;font-size:13px">show list</a></div>
  <div id="selList" hidden></div>
  <div class="line">
+  <input id="sentDir" type="text" maxlength="64" placeholder="Move sent files to folder on source drive (optional), e.g. _Sent" title="Leave empty to keep sent files where they are. With a folder name, each sent file moves into that folder at the top of its drive. Remembered.">
   <input id="sub" type="text" placeholder="Subfolder on receiver (optional), e.g. Show/Day 1">
-  <label style="font-size:13px"><input id="mv" type="checkbox"> Move sent files to _Sent on the source drive</label>
   <button id="clearSel">Clear</button><button id="send" class="pri">Send</button>
  </div>
 </div></div>
@@ -1395,10 +1786,16 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
   <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
   <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
-  <button id="dsave" class="pri">Test and save</button><button id="dclose">Close</button>
+  <button id="dsave" class="pri" title="Log in to the receiver, check the folder can be written, and save it">Connect</button><button id="dclose">Close</button>
+ </div>
+ <div id="dkey" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
+  <span id="dkeyNote" style="flex:1 1 100%;font-size:13px"></span>
+  <input id="dpass" type="password" autocomplete="off" placeholder="receiver's password" style="flex:1 1 200px">
+  <button id="dkeyGo" class="pri">Copy key and connect</button>
  </div>
  <div id="dshares" style="margin:8px 0 4px"></div>
  <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
+ <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
 </div>
  </div>
  <section id="tests" hidden>
@@ -1422,6 +1819,25 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div id="tout"></div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <span class="nm" style="white-space:normal"><b>SSH password logins</b> <span id="sshState" style="font-size:13px;color:var(--mut)">checking…</span><br>
+     <small id="sshNote" style="color:var(--mut)">Normally off: only machines with an SSH key can log in. Turn them on for 5 minutes when a new machine needs to copy its key here; they switch off again by themselves. Logging in at the keyboard is not affected.</small></span>
+    <button id="sshBtn" hidden></button>
+   </div>
+   <div style="margin-top:10px"><small style="color:var(--mut)">Machines allowed to log in here with an SSH key (and so to send files to this machine):</small>
+    <div id="akList" style="margin-top:6px"></div></div>
+   <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <span class="nm" style="white-space:normal"><b>Page password</b><br>
+     <small style="color:var(--mut)">The password for this page (any user name works). Saved in /etc/transfer-ui.env.</small></span>
+    <button id="pwBtn">Change password</button>
+   </div>
+   <div id="pwForm" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
+    <input id="pwCur" type="password" autocomplete="current-password" placeholder="current password" style="flex:1 1 160px">
+    <input id="pwNew" type="password" autocomplete="new-password" placeholder="new password (8+ characters)" style="flex:1 1 160px">
+    <input id="pwNew2" type="password" autocomplete="new-password" placeholder="new password again" style="flex:1 1 160px">
+    <button id="pwSave" class="pri">Save</button>
+    <span id="pwNote" style="flex:1 1 100%;font-size:13px;color:var(--mut)"></span>
+   </div>
+   <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Transfer page service</b> <span id="started" style="color:var(--mut);font-size:13px"></span><br>
      <small style="color:var(--mut)">Restart it after updating transfer_ui.py. Takes a few seconds; files that were sending start over.</small></span>
     <button id="restart">Restart service</button>
@@ -1434,9 +1850,16 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
     <div id="summary" style="flex:1;min-width:0"></div>
     <b id="speed" style="font-size:20px;color:var(--acc);white-space:nowrap" title="Total transfer rate" hidden></b>
    </div>
-   <div style="display:flex;flex-wrap:wrap;gap:10px"><button id="pause">Pause</button><button id="retryAll">Retry failed</button><button id="clearDone">Clear finished</button></div>
+   <div id="conflicts" class="conflicts" hidden></div>
+   <div style="display:flex;flex-wrap:wrap;gap:10px"><button id="pause">Pause</button><button id="retryAll">Retry failed</button></div>
   </div>
   <div id="items" class="card"></div>
+  <div id="doneCard" class="card" style="margin-top:14px" hidden>
+   <div style="display:flex;align-items:baseline;gap:12px;padding:12px 16px 4px">
+    <b id="doneTitle" style="flex:1">Completed</b><button id="clearCompleted" title="Take all completed files off this list (the files on the receiver are not touched)">Clear all</button>
+   </div>
+   <div id="doneItems"></div>
+  </div>
  </section>
  </div>
 </main>
@@ -1447,6 +1870,8 @@ async function api(p,body){const o=body!==undefined?{method:'POST',headers:{'Con
 function el(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(k,v===true?'':v)}for(const kid of kids.flat()){if(kid==null)continue;e.append(kid.nodeType?kid:document.createTextNode(kid))}return e}
 function put(node,...kids){node.replaceChildren(...kids.flat().filter(k=>k!=null&&k!==false&&k!==''))}
 function fb(n){const u=['B','KB','MB','GB','TB','PB'];let i=0;while(n>=1000&&i<5){n/=1000;i++}return(i?n.toFixed(n>=100?0:1):Math.round(n))+' '+u[i]}
+function fdate(t){if(!t)return'';const d=new Date(t*1000),now=new Date();
+ return d.toLocaleString([],d.getFullYear()===now.getFullYear()?{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}:{year:'numeric',month:'short',day:'numeric'})}
 function fr(bps){const b=bps*8;if(b>=1e9)return(b/1e9).toFixed(2)+' Gbps';if(b>=1e6)return(b/1e6).toFixed(0)+' Mbps';return(b/1e3).toFixed(0)+' kbps'}
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3500)}
 const sel=new Map();let cur='',entries=[];
@@ -1458,7 +1883,7 @@ function showTab(n){
  if(WIDE.matches){if(n==='tests')testsOpen=!testsOpen;$('#choose').hidden=false;$('#xfer').hidden=false;$('#tests').hidden=!testsOpen;
   $('#xtop').hidden=false;$('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
  testsOpen=false;$('#xtop').hidden=n!=='xfer';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
-$('#tabTests').onclick=()=>{if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
+$('#tabTests').onclick=()=>{loadSsh();loadKeys();if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
  try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
@@ -1466,6 +1891,39 @@ for(const k of['link','net','read','write'])$('#t'+k[0].toUpperCase()+k.slice(1)
 $('#tAll').onclick=async()=>{const b=$('#tAll');b.disabled=true;$('#tout').innerHTML='';for(const k of['link','net','read','write'])await runTest(k,true);b.disabled=false};
 $('#tabChoose').onclick=()=>showTab('choose');$('#setupBtn').onclick=()=>$('#tabTests').click();
 let startedAt=null;
+let sshTick=null;
+async function loadSsh(){const st=$('#sshState'),b=$('#sshBtn');clearInterval(sshTick);
+ try{const j=await api('/api/ssh');if(j.error){st.textContent='· '+j.error;st.style.color='var(--mut)';b.hidden=true;return}
+  const keys=' · '+j.keys+' key'+(j.keys===1?'':'s')+' can log in as '+j.user;b.hidden=false;
+  if(j.passwords&&j.expires){const end=Date.now()+(j.expires-j.now)*1000;st.style.color='var(--warn)';
+   const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
+    st.textContent='· allowed for '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' more'+keys;
+    if(left<=0){clearInterval(sshTick);setTimeout(loadSsh,3000)}};
+   tick();sshTick=setInterval(tick,1000);b.textContent='Turn off now';b.className=''}
+  else if(j.passwords){st.style.color='var(--warn)';st.textContent='· allowed (always on: not limited by this page)'+keys;b.textContent='Turn off';b.className='pri'}
+  else{st.style.color='var(--ok)';st.textContent='· off (keys only)'+keys;b.textContent='Turn on for 5 minutes';b.className=''}
+  b.onclick=async()=>{const off=j.passwords;
+   if(off&&!j.keys){toast('Add an SSH key for '+j.user+' first (ssh-copy-id from the other machine), or nobody could log in over SSH');return}
+   if(!off&&!confirm('Allow SSH password logins on this machine for 5 minutes?\n\nUse it to add a new machine\'s key (ssh-copy-id, or Connect on that machine\'s page). After 5 minutes only machines with a key can log in again; sessions already open stay.'))return;
+   b.disabled=true;try{await api('/api/ssh',{passwords:!off});toast(off?'SSH password logins are off':'SSH password logins allowed for 5 minutes')}catch(e){toast(e.message)}b.disabled=false;loadSsh()}}
+ catch(e){st.textContent='· '+e.message;b.hidden=true}}
+async function loadKeys(){const L=$('#akList');
+ try{const j=await api('/api/authkeys');
+  if(!j.keys.length){L.replaceChildren(el('div',{class:'empty',style:'padding:8px 0'},'No SSH keys yet: no other machine can log in here without a password.'));return}
+  L.replaceChildren(...j.keys.map(k=>el('div',{class:'row',style:'padding:6px 0'},
+   el('span',{class:'nm',style:'white-space:normal'},'🔑 '+(k.label||'(no label)'),el('br'),
+    el('small',{style:'color:var(--mut)'},k.type.replace('ssh-','').toUpperCase()+' '+k.fp.slice(0,19)+'…'+(k.restricted?' · restricted':'')+' · '+
+     (k.last?'last login '+new Date(k.last*1000).toLocaleString()+' from '+k.from:'no login in the last 90 days'))),
+   el('button',{onclick:async()=>{if(!confirm('Remove the key "'+(k.label||k.fp)+'"?\n\nThat machine can no longer log in here over SSH, so it can\'t send files to this machine until its key is added again. A copy of the old list is kept in '+j.file+'.bak.'))return;
+    try{await api('/api/authkeys_remove',{fp:k.fp});toast('Key removed')}catch(e){toast(e.message)}loadKeys()}},'Remove'))))}
+ catch(e){L.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}}
+$('#pwBtn').onclick=()=>{const f=$('#pwForm');f.hidden=!f.hidden;if(!f.hidden)$('#pwCur').focus()};
+$('#pwSave').onclick=async()=>{const n=$('#pwNote'),a=$('#pwNew').value;n.style.color='var(--bad)';
+ if(a.length<8){n.textContent='The new password needs at least 8 characters.';return}
+ if(a!==$('#pwNew2').value){n.textContent='The two new passwords differ.';return}
+ try{await api('/api/uipass',{current:$('#pwCur').value,new:a});for(const id of['pwCur','pwNew','pwNew2'])$('#'+id).value='';
+  n.style.color='var(--ok)';n.textContent='Saved. Your browser will now ask for the new password.';setTimeout(()=>location.reload(),2500)}
+ catch(e){n.textContent=e.message}};
 $('#restart').onclick=async()=>{const b=$('#restart');const c=(lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0;
  if(!confirm(c?c+' file(s) are sending right now. They will start over after the restart. Restart anyway?':'Restart the transfer page service now?'))return;
  b.disabled=true;const before=startedAt;
@@ -1519,14 +1977,24 @@ async function browse(path){if(!path)return loadRoots();
  renderList(j.truncated)}catch(e){toast(e.message)}}
 
 function testFile(e){if(e.dir||$('#tests').hidden)return;const t=$('#tpath');t.value=e.path;t.style.borderColor='var(--acc)';clearTimeout(testFile.t);testFile.t=setTimeout(()=>t.style.borderColor='',1200)}
-function renderList(trunc){const f=$('#filter').value.trim().toLowerCase();const v=$('#view');const shown=entries.filter(e=>!f||e.name.toLowerCase().includes(f));
+// Sort by name, size or modified date (click a heading; again to reverse). Folders stay above files;
+// sorting by size orders the folders by name. Remembered in this browser.
+let fsort=JSON.parse(localStorage.getItem('fsort')||'{"k":"name","d":1}');
+const nameCmp=(a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'});
+function sortEntries(list){const{k,d}=fsort;return[...list].sort((a,b)=>{if(a.dir!==b.dir)return a.dir?-1:1;
+ let c=k==='size'&&!a.dir?a.size-b.size:k==='mtime'?a.mtime-b.mtime:0;return(c||nameCmp(a,b))*(k==='size'&&a.dir?1:d)})}
+function sortBy(k,trunc){fsort=fsort.k===k?{k,d:-fsort.d}:{k,d:k==='name'?1:-1};localStorage.setItem('fsort',JSON.stringify(fsort));renderList(trunc)}
+function sortHead(k,label,cls,trunc){const on=fsort.k===k;return el('span',{class:cls+' sorth'+(on?' on':''),title:'Sort by '+label.toLowerCase(),onclick:()=>sortBy(k,trunc)},label+(on?(fsort.d>0?' ▲':' ▼'):''))}
+function renderList(trunc){const f=$('#filter').value.trim().toLowerCase();const v=$('#view');const shown=sortEntries(entries.filter(e=>!f||e.name.toLowerCase().includes(f)));
  if(!shown.length){v.replaceChildren(el('div',{class:'card empty'},entries.length?'Nothing matches the filter.':'This folder is empty.'));return}
  const all=el('input',{type:'checkbox',onchange:ev=>{for(const e of shown){if(ev.target.checked)sel.set(e.path,e);else sel.delete(e.path)}renderList(trunc);updateBar()}});
  all.checked=shown.every(e=>sel.has(e.path));
- const head=el('div',{class:'row head'},all,el('span',{class:'nm'},'Select all ('+shown.length+')'),el('span',{class:'meta'},'Size'));
+ all.title='Select all';
+ const head=el('div',{class:'row head'},all,el('span',{class:'nm'},sortHead('name','Name','',trunc),el('span',{style:'color:var(--mut);font-size:13px'},'  ·  '+shown.length+' item'+(shown.length===1?'':'s'))),
+  sortHead('size','Size','meta sz',trunc),sortHead('mtime','Modified','meta dt',trunc));
  const rows=shown.map(e=>{const cb=el('input',{type:'checkbox',onchange:ev=>{if(ev.target.checked){sel.set(e.path,e);testFile(e)}else sel.delete(e.path);renderList(trunc);updateBar()}});cb.checked=sel.has(e.path);
   const nm=el('span',{class:'nm'+(e.dir?' dir':''),onclick:e.dir?()=>browse(e.path):()=>testFile(e)},(e.dir?'📁 ':'🎞 ')+e.name);
-  return el('div',{class:'row'},cb,nm,el('span',{class:'meta'},e.dir?'':fb(e.size)))});
+  return el('div',{class:'row'},cb,nm,el('span',{class:'meta sz'},e.dir?'':fb(e.size)),el('span',{class:'meta dt',title:new Date(e.mtime*1000).toLocaleString()},fdate(e.mtime)))});
  v.replaceChildren(el('div',{class:'card'},head,rows,trunc?el('div',{class:'empty'},'Showing the first 5000 entries. Use the filter.'):null))}
 $('#filter').oninput=()=>renderList(false);
 
@@ -1538,50 +2006,117 @@ function updateBar(){const bar=$('#bar');if(!sel.size||$('#choose').hidden){bar.
   $('#selInfo').textContent=j.files.toLocaleString()+' file'+(j.files===1?'':'s')+' · '+fb(j.bytes)+(j.truncated?'+':'')+' selected';$('#send').disabled=j.files===0}catch(e){if(id===pv)$('#selInfo').textContent='Could not count: '+e.message}},350)}
 $('#selToggle').onclick=()=>{const L=$('#selList');L.hidden=!L.hidden;$('#selToggle').textContent=L.hidden?'show list':'hide list'};
 $('#clearSel').onclick=()=>{sel.clear();renderList(false);updateBar()};
-$('#send').onclick=async()=>{const b=$('#send');b.disabled=true;try{const j=await api('/api/queue',{paths:[...sel.keys()],subfolder:$('#sub').value,move_source:$('#mv').checked});
+$('#send').onclick=async()=>{const b=$('#send');b.disabled=true;try{const j=await api('/api/queue',{paths:[...sel.keys()],subfolder:$('#sub').value,sent_dir:$('#sentDir').value});
  toast('Queued '+j.added+' file'+(j.added===1?'':'s')+' ('+fb(j.bytes)+')'+(j.skipped?' · '+j.skipped+' already queued':''));sel.clear();renderList(false);updateBar();showTab('xfer')}catch(e){toast(e.message)}b.disabled=false};
 
 let paused=false,lastStatus=null;
 async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
-$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden&&$('#dhost').value.trim())findShares()};
+$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden){loadMe();if($('#dhost').value.trim())findShares()}};
 $('#nycTop').onclick=()=>{showTab('xfer');if($('#destbox').hidden)$('#nyc').click()};
 function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
- const cur=$('#dfolder').value.trim().replace(/\/+$/,'');
- const btns=f.shares.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');
-  if(s.dead)return el('button',{disabled:true,style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0;color:var(--bad)',title:s.source+' is not answering on '+f.host},'🗄 '+s.path+' · not responding');
-  return el('button',{class:on?'pri':'',style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:s.source+' ('+s.fstype+')',
-  onclick:()=>{$('#dfolder').value=s.path;$('#dsave').click()}},'🗄 '+s.path+(s.free!=null?' · '+fb(s.free)+' free':''))});
+ const cur=$('#dfolder').value.trim().replace(/\/+$/,''),st='font-size:13px;padding:4px 10px;margin:0 6px 6px 0';
+ const user=f.host.split('@')[0];
+ const mk=(list,icon)=>list.map(s=>{const on=cur===s.path||cur.startsWith(s.path+'/');
+  if(s.dead)return el('button',{disabled:true,style:st+';color:var(--bad)',title:s.source+' is not answering on '+f.host},icon+' '+s.path+' · not responding');
+  if(!s.writable)return el('button',{disabled:true,style:st,title:user+' cannot write here ('+s.source+', '+s.fstype+')'},icon+' '+s.path+' · read-only');
+  return el('button',{class:on?'pri':'',style:st,title:s.source+' ('+s.fstype+')',
+   onclick:()=>{$('#dfolder').value=s.path;$('#dsave').click()}},icon+' '+s.path+(s.free!=null?' · '+fb(s.free)+' free':''))});
+ const lbl=t=>el('div',{style:'font-size:13px;color:var(--mut);margin:4px 0 6px'},t);
+ const drives=f.drives||[];
  put(box,
-  el('div',{style:'font-size:13px;color:var(--mut);margin-bottom:6px'},f.shares.length?'Network shares mounted on '+f.host+' (click to use; add a subfolder after it if you like):':'No network shares are mounted on '+f.host+'. Add one on that machine\'s own page (Choose files > Network shares).'),
-  btns.length?el('div',{},btns):null,
+  lbl(f.shares.length?'Network shares mounted on '+f.host+' (click to use; add a subfolder after it if you like):':'No network shares are mounted on '+f.host+'. Add one on that machine\'s own page (Choose files > Network shares).'),
+  f.shares.length?el('div',{},mk(f.shares,'🗄')):null,
+  drives.length?lbl('Drives mounted on '+f.host+':'):null,
+  drives.length?el('div',{},mk(drives,'💽')):null,
   f.gvfs.length?el('div',{class:'note'},'Opened in the Files app on '+f.host+', which bbcp cannot write to: '+f.gvfs.map(p=>p.split('/').pop()).join(', ')+'. Mount it from that machine\'s page instead.'):null)}
 let findSeq=0;
 async function findShares(){const id=++findSeq;try{const f=await api('/api/remote_shares?host='+encodeURIComponent($('#dhost').value.trim()));if(id===findSeq)showShares(f)}catch(e){if(id===findSeq)$('#dshares').replaceChildren()}}
 $('#dhost').onchange=()=>{if($('#dhost').value.trim())findShares()};
 $('#dclose').onclick=()=>{$('#destbox').hidden=true};
-$('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Testing…';try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Saved: '+j.dest;toast('Destination set');showShares(j.found);poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message}b.disabled=false};
+$('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Connecting…';$('#dkey').hidden=true;++findSeq;try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});++findSeq;$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Connected and saved: '+j.dest;toast('Destination set');if(j.found)showShares(j.found);else findShares();poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message;
+  if(!keyTried&&/Permission denied \(|Host key verification failed/.test(e.message))keySetup()}b.disabled=false;keyTried=false};
+let keyTried=false;   // a save right after copying the key must not start the key setup again (no loops)
+// The receiver doesn't accept this machine yet: save its host key, and copy this machine's SSH key with its password.
+async function keySetup(password){const host=$('#dhost').value.trim(),n=$('#dkeyNote');$('#dkey').hidden=false;
+ n.style.color='var(--mut)';n.textContent=password?'Copying the key…':'Checking…';$('#dkeyGo').disabled=true;
+ try{const j=await api('/api/copy_key',{host,password:password||''});
+  if(j.need_password){n.textContent='This machine can\'t log in to '+host+' with an SSH key yet. Enter that user\'s password on the receiver once to copy this machine\'s key there (the password is not saved).';$('#dpass').hidden=false;$('#dkeyGo').hidden=false;$('#dpass').focus()}
+  else{$('#dpass').value='';$('#dkey').hidden=true;toast(j.message);keyTried=true;$('#dsave').click()}}
+ catch(e){n.style.color='var(--bad)';n.textContent=e.message;$('#dpass').hidden=!password;$('#dkeyGo').hidden=!password}
+ $('#dkeyGo').disabled=false}
+$('#dkeyGo').onclick=()=>{const p=$('#dpass').value;if(!p){$('#dpass').focus();return}keySetup(p)};
+$('#dpass').onkeydown=e=>{if(e.key==='Enter')$('#dkeyGo').click()};
+async function loadMe(){try{const j=await api('/api/whoami');
+ put($('#dme'),'This machine ('+j.hostname+'): ',j.lan.map(a=>a.ip+' ('+a.iface+')').join(', ')||'no LAN address',
+  ' · public IP: ',j.public?el('b',{style:'color:var(--fg)'},j.public):'unknown',
+  j.public?' (other sites send here via '+(j.user||'user')+'@'+j.public+', with TCP 22 and 5031 forwarded on the router)':'')}catch(e){}}
 function render(s){paused=s.paused;const h=s.health;
- if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host)$('#destbox').hidden=false;else if(!$('#destbox').hidden)findShares()}
+ if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host){$('#destbox').hidden=false;loadMe()}else if(!$('#destbox').hidden)findShares()}
  for(const n of[$('#nyc'),$('#nycTop')]){if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent='Receiver: '+s.dest+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.textContent=s.dest?'Receiver: '+s.dest+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}}
  const c=s.counts;const active=(c.sending||0)+(c.verifying||0),q=c.queued||0,fl=c.failed||0;
  const sp=$('#speed');if(active){sp.hidden=false;sp.textContent=fr(s.speed)}else sp.hidden=true;
  $('#badge').textContent=(active+q+fl)?'('+(active+q)+(fl?' · '+fl+' failed':'')+')':'';
- $('#summary').textContent=(s.paused?'Paused · ':'')+active+' sending · '+q+' queued · '+(c.done||0)+' done'+(fl?' · '+fl+' failed':'')+' · '+fb(s.done_bytes)+' of '+fb(s.total_bytes);
+ const ex=c.exists||0;
+ $('#summary').textContent=(s.paused?'Paused · ':'')+active+' sending · '+q+' queued · '+(c.done||0)+' done'+(fl?' · '+fl+' failed':'')+(ex?' · '+ex+' already on the receiver':'')+' · '+fb(s.done_bytes)+' of '+fb(s.total_bytes);
+ const cf=$('#conflicts');cf.hidden=!ex;
+ if(ex){const all=ch=>el('button',{class:ch==='skip'?'pri':'',onclick:async()=>{try{await api('/api/resolve_all',{choice:ch});poll()}catch(e){toast(e.message)}}},{skip:'Skip all',replace:'Replace all',keep:'Keep both for all'}[ch]);
+  put(cf,el('b',{},(ex===1?'1 file is':ex+' files are')+' already on the receiver and waiting for you. They are not sent until you choose.'),all('skip'),all('replace'),all('keep'))}
+ if(ex>(render.ex||0))toast((ex===1?'A file is':ex+' files are')+' already on the receiver: choose Skip, Replace or Keep both');render.ex=ex;
  $('#pause').textContent=s.paused?'Resume':'Pause';
  for(const[id,k]of[['streams','streams'],['jobs','jobs']]){const i=$('#'+id);if(document.activeElement!==i)i.value=s[k]}
- const box=$('#items');if(!s.items.length){box.replaceChildren(el('div',{class:'empty'},'Nothing queued yet. Choose files and press Send.'));return}
- box.replaceChildren(...s.items.map(i=>{const bar=el('div',{class:'barfg'});bar.style.width=(i.status==='done'?100:(i.pct||0))+'%';
-  const acts=[];if(i.status==='failed'||i.status==='cancelled')acts.push(el('button',{onclick:()=>act('retry',i.id)},'Retry'),el('button',{title:'Take it off the list',onclick:()=>act('remove',i.id)},'Remove'));
+ if(!render.sentLoaded){$('#sentDir').value=s.sent_dir||'';render.sentLoaded=true}
+ const row=i=>{const bar=el('div',{class:'barfg'});bar.style.width=(i.status==='done'?100:(i.pct||0))+'%';
+  const acts=[];if(i.status==='failed'||i.status==='cancelled'||i.status==='skipped')acts.push(el('button',{title:i.status==='skipped'?'Queue it again (checks the receiver again)':'',onclick:()=>act('retry',i.id)},'Retry'));
+  if(i.status==='exists')acts.push(
+   el('button',{class:'pri',title:'Don\'t send it',onclick:()=>resolve(i.id,'skip')},'Skip'),
+   el('button',{title:'Send it and overwrite the file on the receiver',onclick:()=>{if(confirm('Replace '+i.rel+' on the receiver with this copy?'))resolve(i.id,'replace')}},'Replace'),
+   el('button',{title:'Send it under a new name, e.g. "name (2).mov"',onclick:()=>resolve(i.id,'keep')},'Keep both'));
+  if(i.status==='failed'||i.status==='cancelled'||i.status==='skipped')acts.push(el('button',{title:'Take it off the list',onclick:()=>act('remove',i.id)},'Remove'));
   if(i.status==='queued'||i.status==='sending')acts.push(el('button',{onclick:()=>act('cancel',i.id)},'Cancel'));
-  const info=i.status==='sending'?((i.pct||0)+'%'+(i.speed?' · '+fr(i.speed):'')):i.status==='verifying'?'verifying…':'';
-  return el('div',{class:'it'},el('div',{class:'top'},el('span',{class:'nm',title:i.src},(i.subfolder?i.subfolder+'/':'')+i.rel),el('span',{class:'meta',style:'color:var(--mut);font-size:13px'},fb(i.size)),info?el('span',{class:'meta',style:'font-size:13px'},info):null,el('span',{class:'st '+i.status},i.status),acts),
-   (i.status==='sending'||i.status==='verifying'||i.status==='done')?el('div',{class:'barbg'},bar):null,
-   i.error?el('div',{class:'err'},i.error):null,i.note?el('div',{class:'note'},i.note):null)}))}
+  const secs=i.finished&&i.started?i.finished-i.started:0;
+  const info=i.status==='sending'?((i.pct||0)+'%'+(i.speed?' · '+fr(i.speed):'')):i.status==='verifying'?'verifying…':
+   i.status==='done'?((secs>0?fr(i.size/secs)+' avg · ':'')+(i.finished?new Date(i.finished*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'')):'';
+  return el('div',{class:'it'},el('div',{class:'top'},el('span',{class:'nm',title:i.status==='done'&&i.final?'On the receiver: '+i.final:i.src},(i.subfolder?i.subfolder+'/':'')+i.rel),el('span',{class:'meta',style:'color:var(--mut);font-size:13px'},fb(i.size)),info?el('span',{class:'meta',style:'font-size:13px'},info):null,el('span',{class:'st '+i.status},{exists:'already there'}[i.status]||i.status),acts),
+   (i.status==='sending'||i.status==='verifying')?el('div',{class:'barbg'},bar):null,
+   i.status==='done'&&i.final?el('div',{class:'note',style:'color:var(--mut)'},'→ '+i.final):null,
+   i.status==='exists'&&i.conflict?el('div',{class:'note',style:'color:var(--warn)'},conflictText(i)):null,
+   i.error?el('div',{class:'err'},i.error):null,i.note?el('div',{class:'note'},i.note):null)};
+ const live=s.items.filter(i=>i.status!=='done'),done=s.items.filter(i=>i.status==='done'),box=$('#items');
+ if(live.length)box.replaceChildren(...live.map(row));
+ else box.replaceChildren(el('div',{class:'empty'},done.length?'Nothing sending or queued.':'Nothing queued yet. Choose files and press Send.'));
+ const nd=(s.counts.done||0);$('#doneCard').hidden=!done.length;
+ $('#doneTitle').textContent='Completed ('+nd+(nd>done.length?', last '+done.length+' shown':'')+')';
+ lastDone=done;if(done.length)renderDone()}
+// Completed card: columns like the file browser; click Name, Size, Speed or Completed to sort (again to reverse).
+let lastDone=[],csort=JSON.parse(localStorage.getItem('csort')||'{"k":"finished","d":-1}');
+const avgSpeed=i=>i.finished&&i.started&&i.finished>i.started?i.size/(i.finished-i.started):0;
+function renderDone(){const{k,d}=csort,key={name:null,size:i=>i.size,speed:avgSpeed,finished:i=>i.finished||0}[k];
+ const list=[...lastDone].sort((a,b)=>((key?key(a)-key(b):0)||nameCmp({name:a.rel},{name:b.rel}))*d);
+ const hd=(k2,label,cls)=>{const on=csort.k===k2;return el('span',{class:cls+' sorth'+(on?' on':''),title:'Sort by '+label.toLowerCase(),
+  onclick:()=>{csort=csort.k===k2?{k:k2,d:-csort.d}:{k:k2,d:k2==='name'?1:-1};localStorage.setItem('csort',JSON.stringify(csort));renderDone()}},label+(on?(csort.d>0?' ▲':' ▼'):''))};
+ const head=el('div',{class:'row head'},hd('name','Name','nm'),hd('size','Size','meta sz'),hd('speed','Speed','meta sp'),hd('finished','Completed','meta dt'));
+ const rows=list.map(i=>{const sp=avgSpeed(i);return el('div',{class:'row'},
+  el('span',{class:'nm',title:(i.final?'On the receiver: '+i.final:i.src)},(i.subfolder?i.subfolder+'/':'')+i.rel,
+   i.final?el('small',{style:'display:block;color:var(--mut);overflow:hidden;text-overflow:ellipsis'},'→ '+i.final):null,
+   i.note?el('small',{class:'note',style:'display:block'},i.note):null),
+  el('span',{class:'meta sz'},fb(i.size)),el('span',{class:'meta sp'},sp?fr(sp):''),
+  el('span',{class:'meta dt',title:i.finished?new Date(i.finished*1000).toLocaleString():''},fdate(i.finished)))});
+ $('#doneItems').replaceChildren(head,...rows)}
+function conflictText(i){const c=i.conflict,same=c.size===i.size&&Math.abs(c.mtime-i.mtime)<=2;
+ return 'Already on the receiver: '+c.path+' ('+fb(c.size)+', modified '+new Date(c.mtime*1000).toLocaleString()+'). '+
+  (same?'Same size and date: probably the same file.':c.size===i.size?'Same size, different date.':'Different size: '+fb(i.size)+' here.')}
+async function resolve(id,choice){try{await api('/api/resolve',{id,choice});poll()}catch(e){toast(e.message)}}
 async function act(a,id){try{await api('/api/'+a,{id});poll()}catch(e){toast(e.message)}}
 $('#pause').onclick=async()=>{await api('/api/'+(paused?'resume':'pause'),{});poll()};
 $('#retryAll').onclick=async()=>{await api('/api/retry_failed',{});poll()};
-$('#clearDone').onclick=async()=>{await api('/api/clear',{});poll()};
+$('#clearCompleted').onclick=async()=>{const n=lastStatus&&lastStatus.counts.done||0;
+ if(!confirm('Clear all '+n+' completed file'+(n===1?'':'s')+' from this list?\n\nOnly the list is cleared: the files on the receiver are not touched.'))return;
+ try{await api('/api/clear_completed',{});poll()}catch(e){toast(e.message)}};
+// Optional "move sent files" folder: one plain folder name, or empty for "don't move". Remembered by the page.
+const sentOk=v=>{v=v.trim();return!v||(v!=='.'&&v!=='..'&&v.length<=64&&!/[\/\\]/.test(v))};
+$('#sentDir').oninput=()=>{$('#sentDir').style.borderColor=sentOk($('#sentDir').value)?'':'var(--bad)'};
+$('#sentDir').onchange=async()=>{if(!sentOk($('#sentDir').value))return;try{await api('/api/settings',{sent_dir:$('#sentDir').value})}catch(e){toast(e.message)}};
 for(const id of['streams','jobs'])$('#'+id).onchange=async()=>{try{await api('/api/settings',{streams:+$('#streams').value,jobs:+$('#jobs').value});poll()}catch(e){toast(e.message)}};
 setInterval(poll,1500);
 showTab('choose');loadRoots();
@@ -1645,11 +2180,16 @@ def main():
         CFG.dest = CFG.host = CFG.remote_root = ""
     CFG.roots = [r for r in (x.strip() for x in args.roots.split(",")) if r]
     CFG.streams, CFG.jobs, CFG.window = args.streams, args.jobs, args.window
-    try:  # streams / files at once saved from the Setup panel win over the command line
+    CFG.sent_dir = ""                     # "move sent files to" folder; "" = don't move
+    try:  # settings saved from the page win over the command line
         with open(args.state + ".settings") as f:
             saved = json.load(f)
         CFG.streams = max(1, min(64, int(saved.get("streams", CFG.streams))))
         CFG.jobs = max(1, min(8, int(saved.get("jobs", CFG.jobs))))
+        try:   # (settings from the checkbox version: unticked meant "don't move")
+            CFG.sent_dir = clean_sent_dir(saved.get("sent_dir", "") if saved.get("move_source", True) else "")
+        except ValueError:
+            pass
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     CFG.retries, CFG.checksum, CFG.bbcp_extra = args.retries, args.checksum, args.bbcp_extra
@@ -1681,6 +2221,7 @@ def main():
     load_state()
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
+    threading.Thread(target=ssh_window_check, daemon=True).start()
 
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True

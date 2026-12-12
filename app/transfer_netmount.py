@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""Root helper for the transfer page: add, mount, unmount and remove SMB (CIFS) shares under /mnt.
+"""Root helper for the transfer page: add, mount, unmount and remove SMB (CIFS) shares under /mnt,
+turn SSH password logins on or off, and set the transfer page's password.
 
 Installed as /usr/local/sbin/transfer-netmount (root:root, 755). The page runs it through sudo, allowed by
 /etc/sudoers.d/transfer-netmount:  <user> ALL=(root) NOPASSWD: /usr/local/sbin/transfer-netmount
@@ -13,12 +14,17 @@ belong to the user who ran sudo. Only units this helper wrote (first line is the
   transfer-netmount unmount NAME
   transfer-netmount remove NAME
   transfer-netmount forceunmount PATH   cut off any CIFS/NFS mount under /mnt or /media whose server is gone
+  transfer-netmount sshpw status|on|off|expire
+                     SSH password logins: on = for 5 minutes, then a timer runs "expire" (forced off);
+                     off = keys only, refused if the user has no key
+  transfer-netmount uipass       JSON on stdin: password   (the page's own login, in /etc/transfer-ui.env)
   transfer-netmount check
 Prints one JSON object. Exit 0 on success, 1 on error ({"error": "..."}).
 """
 import ctypes
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -35,6 +41,10 @@ DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{0,64}$")
 VERSIONS = ("3.1.1", "3.0", "2.1")
 NET_FS = {"cifs", "smb3", "nfs", "nfs4"}
 MNT_FORCE, MNT_DETACH = 1, 2
+# sshd uses the first value it reads and Ubuntu includes sshd_config.d/*.conf in name order at the top of
+# sshd_config, so "05-" wins over the main file and over later drop-ins (e.g. 50-cloud-init.conf).
+SSHD_CONF = "/etc/ssh/sshd_config.d/05-transfer-ui.conf"
+KEY_RE = re.compile(r"^(\S+\s+)?(ssh-(ed25519|rsa|dss)|ecdsa-sha2-\S+|sk-\S+)\s+AAAA")
 
 
 class Fail(Exception):
@@ -85,6 +95,122 @@ def force_unmount(path):
     if mounts().get(path) not in NET_FS:
         raise Fail(f"{path} is not a mounted network share")
     detach(path)
+    return {"ok": True}
+
+
+SSH_WINDOW = 300                        # seconds password logins stay on after "Turn on"
+OFF_TIMER = "transfer-ui-sshpw-off"     # transient systemd timer that turns them off again
+HELPER = "/usr/local/sbin/transfer-netmount"
+
+
+def ssh_expires():
+    """Unix time the page's "on" window ends (written into the managed file), or None."""
+    try:
+        with open(SSHD_CONF) as f:
+            for ln in f:
+                if ln.startswith("# expires "):
+                    return int(ln.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def ssh_status():
+    r = run("sshd", "-T", timeout=20)
+    if r.returncode != 0:
+        raise Fail("cannot read the SSH server settings: " + (r.stderr.strip() or "sshd -T failed"))
+    eff = dict(ln.split(" ", 1) for ln in r.stdout.splitlines() if " " in ln)
+    passwords = eff.get("passwordauthentication") == "yes" or eff.get("kbdinteractiveauthentication") == "yes"
+    uid = os.environ.get("SUDO_UID", "")
+    user, keys = "", 0
+    if uid.isdigit():
+        pw = pwd.getpwuid(int(uid))
+        user = pw.pw_name
+        try:
+            with open(os.path.join(pw.pw_dir, ".ssh", "authorized_keys")) as f:
+                keys = sum(1 for ln in f if KEY_RE.match(ln.strip()))
+        except OSError:
+            pass
+    return {"ok": True, "passwords": passwords, "user": user, "keys": keys,
+            "managed": os.path.exists(SSHD_CONF), "expires": ssh_expires() if passwords else None,
+            "now": int(time.time())}
+
+
+def write_sshd(on, expires=None):
+    old = None
+    try:
+        with open(SSHD_CONF) as f:
+            old = f.read()
+    except OSError:
+        pass
+    with open(SSHD_CONF, "w") as f:
+        f.write("# managed by transfer-ui (Setup > SSH password logins)\n"
+                + (f"# expires {expires}\n" if expires else "")
+                + f"PasswordAuthentication {'yes' if on else 'no'}\nKbdInteractiveAuthentication no\n")
+    os.chmod(SSHD_CONF, 0o644)
+    t = run("sshd", "-t", timeout=20)
+    if t.returncode != 0:                       # never leave a config that sshd rejects
+        if old is None:
+            os.unlink(SSHD_CONF)
+        else:
+            with open(SSHD_CONF, "w") as f:
+                f.write(old)
+        raise Fail("SSH rejected the change, nothing changed: " + t.stderr.strip())
+    # Reload, not restart: open sessions stay. If sshd isn't running (socket-activated), it reads the file at start.
+    run("systemctl", "try-reload-or-restart", "ssh.service", timeout=30)
+
+
+def stop_off_timer():
+    run("systemctl", "stop", OFF_TIMER + ".timer", timeout=20)
+    run("systemctl", "reset-failed", OFF_TIMER + ".timer", OFF_TIMER + ".service", timeout=20)
+
+
+def ssh_on():
+    """Allow password logins for SSH_WINDOW seconds. A transient root timer turns them off again, so it happens
+    even if the page is stopped; the expiry in the file covers a reboot (the page checks it when it starts)."""
+    expires = int(time.time()) + SSH_WINDOW
+    write_sshd(True, expires)
+    stop_off_timer()
+    r = run("systemd-run", f"--unit={OFF_TIMER}", f"--on-active={SSH_WINDOW}", "--timer-property=AccuracySec=1s",
+            "--description=Turn SSH password logins off again (transfer page)", HELPER, "sshpw", "expire",
+            timeout=30)
+    if r.returncode != 0:                       # no timer, no "on": never leave passwords on without an end
+        write_sshd(False)
+        raise Fail("could not start the 5-minute timer, so password logins stay off: " + r.stderr.strip())
+    return ssh_status()
+
+
+def ssh_off(force=False):
+    """Keys only. The manual switch refuses when the user has no key; the timer (force) always turns them off:
+    logging in at the keyboard is not affected, so nobody is locked out of the machine."""
+    if not force and ssh_status()["keys"] == 0:
+        raise Fail("this user has no SSH keys in ~/.ssh/authorized_keys; add one first, or nobody could log "
+                   "in over SSH")
+    write_sshd(False)
+    stop_off_timer()
+    return ssh_status()
+
+
+UI_ENV = "/etc/transfer-ui.env"
+# systemd reads EnvironmentFile values with its own quoting rules; keep to characters that need none.
+UI_PASS_RE = re.compile(r"^[A-Za-z0-9!#$%&()*+,\-./:;<=>?@\[\]^_`{|}~][ -!#-&(-\[\]-~]{6,126}[A-Za-z0-9!#$%&()*+,\-./:;<=>?@\[\]^_`{|}~]$")
+
+
+def ui_password(data):
+    pw = str(data.get("password", ""))
+    if not UI_PASS_RE.match(pw):
+        raise Fail("password: 8 to 128 characters; no quotes or backslashes, no spaces at the start or end")
+    try:
+        with open(UI_ENV) as f:
+            lines = [ln for ln in f.read().splitlines() if not ln.startswith("TRANSFER_UI_PASSWORD=")]
+    except FileNotFoundError:
+        lines = []
+    tmp = UI_ENV + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write("\n".join(lines + [f"TRANSFER_UI_PASSWORD={pw}"]) + "\n")
+    os.replace(tmp, UI_ENV)
     return {"ok": True}
 
 
@@ -238,6 +364,14 @@ def main():
     args = sys.argv[1:]
     if args == ["check"]:
         return {"ok": True}
+    if args == ["uipass"]:
+        try:
+            data = json.loads(sys.stdin.read(4096) or "{}")
+        except ValueError:
+            raise Fail("bad input")
+        if not isinstance(data, dict):
+            raise Fail("bad input")
+        return ui_password(data)
     if args == ["add"]:
         try:
             data = json.loads(sys.stdin.read(65536) or "{}")
@@ -246,6 +380,9 @@ def main():
         if not isinstance(data, dict):
             raise Fail("bad input")
         return add(data)
+    if len(args) == 2 and args[0] == "sshpw" and args[1] in ("status", "on", "off", "expire"):
+        return {"status": ssh_status, "on": ssh_on, "off": ssh_off,
+                "expire": lambda: ssh_off(force=True)}[args[1]]()
     if len(args) == 2 and args[0] == "forceunmount":
         return force_unmount(args[1])
     if len(args) == 2 and args[0] in ("mount", "unmount", "remove"):
@@ -257,7 +394,7 @@ def main():
         else:
             stop(unit, where)
         return {"ok": True}
-    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|forceunmount PATH|check")
+    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|forceunmount PATH|sshpw status|on|off|expire|uipass|check")
 
 
 if __name__ == "__main__":
