@@ -745,19 +745,24 @@ def api_dest(body):
     return {"ok": True, "dest": CFG.dest, "host": host, "folder": folder, "found": found}
 
 
+def recent_file():
+    return os.path.abspath(CFG.state + ".recent")
+
+
 def load_recent():
-    d = read_json(CFG.state + ".recent", [])
+    d = read_json(recent_file(), [])
     return [x for x in d if isinstance(x, dict) and isinstance(x.get("host"), str)
             and isinstance(x.get("folder"), str)][:10] if isinstance(d, list) else []
 
 
 def remember_dest(host, folder):
-    """Receivers that worked (Connect succeeded), newest first, at most 10: the Receiver menu offers them."""
+    """Receivers that worked (Connect succeeded), newest first, at most 10: the Receiver menu offers them.
+    Each receiver + folder pair is its own entry, so changing the folder on a receiver adds a new one."""
     with LOCK:
         lst = [x for x in load_recent() if (x["host"], x["folder"]) != (host, folder)]
         lst.insert(0, {"host": host, "folder": folder, "t": int(time.time())})
         try:
-            write_private(CFG.state + ".recent", json.dumps(lst[:10]) + "\n")
+            write_private(recent_file(), json.dumps(lst[:10]) + "\n")
         except OSError as e:
             log.warning("could not save the recent receivers: %s", e)
 
@@ -1030,6 +1035,7 @@ def read_json(path, default):
 
 
 def write_private(path, text):
+    path = os.path.abspath(path)            # a bare file name (relative --state) has no folder part
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
