@@ -2368,6 +2368,45 @@ def fetch_verified(sha, path, want):
     return data
 
 
+def install_helper(password):
+    """Install the root helper update with this user's own sudo password (typed on the page; given to sudo on
+    stdin, never in argv or logs, not kept). Only the exact file GitHub has for main is installed."""
+    if not password or len(password) > 256 or any(c in password for c in "\r\n\0"):
+        raise ValueError("type this machine's password for " + page_user())
+    info = update_check(fresh=True)
+    want = info["_blobs"]["helper"]
+    if info["helper_current"]:
+        return {"ok": True, "message": "The root helper is already up to date"}
+    data = fetch_verified(info["commit"], "app/transfer_netmount.py", want)
+    with open(HELPER_STAGED, "wb") as f:
+        f.write(data)
+    os.chmod(HELPER_STAGED, 0o644)
+    if file_blob(HELPER_STAGED) != want:
+        raise ValueError("the downloaded helper changed on disk; nothing installed")
+    try:
+        r = subprocess.run(["/usr/bin/sudo", "-S", "-k", "-p", "", "/usr/bin/install", "-m", "755", "-o", "root",
+                            "-g", "root", HELPER_STAGED, NETMOUNT], input=password + "\n", capture_output=True,
+                           text=True, timeout=30, env={**os.environ, "LC_ALL": "C"})
+    except subprocess.TimeoutExpired:
+        raise ValueError("sudo did not answer")
+    if r.returncode != 0:
+        err = r.stderr.strip()
+        if "incorrect password" in err or "Sorry, try again" in err or "no password was provided" in err:
+            raise ValueError("wrong password")
+        if "not in the sudoers" in err or "not allowed" in err:
+            raise ValueError(f"{page_user()} may not use sudo on this machine; run the command as an admin")
+        raise ValueError("sudo failed: " + err[-200:])
+    try:
+        os.unlink(HELPER_STAGED)
+    except OSError:
+        pass
+    UPDATE["t"] = 0
+    if file_blob(NETMOUNT) != want:
+        raise ValueError("install ran but the helper still differs; check " + NETMOUNT)
+    log.warning("root helper updated to %s from the page (sudo by %s)", info["short"], page_user())
+    return {"ok": True, "message": f"Root helper updated to {info['short']}"}
+
+
 def api_update(body):
     action = body.get("action", "check")
     if action == "check":
@@ -2384,6 +2423,8 @@ def api_update(body):
             pass
         log.warning("page rolled back to the previous version")
         return {**api_restart({"force": body.get("force")}), "message": "Went back to the previous version"}
+    if action == "install_helper":
+        return install_helper(str(body.get("password", "")))
     if action != "apply":
         raise ValueError("unknown action")
     info = update_check(fresh=True)
@@ -2921,6 +2962,11 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <span id="upNote" style="display:block;font-size:13px;color:var(--mut)"></span></span>
     <button id="upRoll" hidden>Roll back</button><button id="upApply" class="pri" hidden>Update and restart</button><button id="upCheck">Check for updates</button>
    </div>
+   <div id="upHelper" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
+    <span style="font-size:13px;color:var(--warn);flex:1 1 100%">The root helper (firewall, SSH and NAS settings) has an update. Installing it needs this machine's sudo password:</span>
+    <input id="upPw" type="password" autocomplete="current-password" placeholder="password for this machine's user" style="flex:1 1 220px">
+    <button id="upHelperBtn" class="pri">Install helper update</button>
+   </div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Transfer page service</b> <span id="started" style="color:var(--mut);font-size:13px"></span><br>
      <small style="color:var(--mut)">Restart it after updating transfer_ui.py. Takes a few seconds; files that were sending start over.</small></span>
@@ -3096,16 +3142,22 @@ $('#upCheck').onclick=async()=>{const st=$('#upState'),n=$('#upNote'),b=$('#upCh
  try{const j=await api('/api/update',{action:'check'});const when=new Date(j.date).toLocaleString();
   if(j.page_current){st.style.color='var(--ok)';st.textContent='up to date ('+j.short+', '+when+')';$('#upApply').hidden=true}
   else{st.style.color='var(--warn)';st.textContent='update available: '+j.short+' ('+when+')';$('#upApply').hidden=false}
-  const help=j.helper_current===false?(j.page_current?'The root helper is out of date. ':'')+(j.helper_staged?'Its update is ready; run on this machine: '+j.helper_cmd:'Its update needs sudo: press Update to get it ready, then run the command shown.'):'';
-  put(n,(j.news.length?j.news:[j.message]).slice(-6).map(m=>el('div',{},'• '+m)),help?el('div',{style:'color:var(--warn)'},help):null);
-  $('#upRoll').hidden=!j.rollback;if(j.helper_current===false&&j.page_current&&!j.helper_staged)$('#upApply').hidden=false}
+  put(n,(j.news.length?j.news:[j.message]).slice(-6).map(m=>el('div',{},'• '+m)));
+  $('#upHelper').hidden=!(j.helper_current===false&&j.page_current);
+  if(j.helper_current===false&&!j.page_current)n.append(el('div',{style:'color:var(--warn)'},'The root helper has an update too: after the page restarts, check again to install it.'));
+  $('#upRoll').hidden=!j.rollback}
  catch(e){st.style.color='var(--bad)';st.textContent=e.message}b.disabled=false};
 $('#upApply').onclick=async()=>{const c=sendingNow(),n=$('#upNote'),b=$('#upApply');
  if(!confirm('Download the latest version from GitHub and restart the page?'+(c?'\n\n'+c+' file(s) are sending right now; they will start over.':'')))return;
  b.disabled=true;const before=startedAt;
  try{const j=await api('/api/update',{action:'apply',force:c>0});put(n,el('div',{},j.message),j.helper_cmd?el('div',{style:'color:var(--warn)'},'Root helper: run on this machine: '+j.helper_cmd):null);
-  if(j.restart){$('#upState').textContent='restarting…';waitRestart(before,n)}else b.disabled=false}
+  if(j.restart){$('#upState').textContent='restarting…';waitRestart(before,n)}else{b.disabled=false;$('#upCheck').click()}}
  catch(e){n.textContent=e.message;b.disabled=false}};
+$('#upHelperBtn').onclick=async()=>{const b=$('#upHelperBtn'),pw=$('#upPw');if(!pw.value){pw.focus();return}
+ b.disabled=true;b.textContent='Installing…';
+ try{const j=await api('/api/update',{action:'install_helper',password:pw.value});pw.value='';toast(j.message);$('#upHelper').hidden=true;$('#upCheck').click()}
+ catch(e){toast(e.message);pw.select()}b.disabled=false;b.textContent='Install helper update'};
+$('#upPw').onkeydown=e=>{if(e.key==='Enter')$('#upHelperBtn').click()};
 $('#upRoll').onclick=async()=>{const c=sendingNow();if(!confirm('Go back to the version before the last update and restart?'+(c?'\n\n'+c+' file(s) are sending right now; they will start over.':'')))return;
  const before=startedAt;try{await api('/api/update',{action:'rollback',force:c>0});$('#upState').textContent='restarting…';waitRestart(before,$('#upNote'))}catch(e){$('#upNote').textContent=e.message}};
 $('#restart').onclick=async()=>{const b=$('#restart');const c=(lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0;

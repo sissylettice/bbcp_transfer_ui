@@ -25,8 +25,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   Setup > Updates (`api_update`): GitHub API (public repo, unauthenticated, 60 req/h, check cached 10 min) gives
   main's commit and the blob ids of app/transfer_ui.py and app/transfer_netmount.py; local files are compared with
   `blob_id` (= `git hash-object`). Apply: raw file at that commit, blob id verified, compile + `--help` smoke test,
-  old kept as `.prev`, `.version` = commit, restart. Helper is only staged in `~/transfer-netmount.new` (root code is
-  never installed by the page). Pushing to main is therefore what the machines update to.
+  old kept as `.prev`, `.version` = commit, restart. Helper: `install_helper` with the user's sudo password from the
+  page (`sudo -S -k -p ""`, stdin only), after re-verifying the downloaded file's blob id; never without a password. Pushing to main is therefore what the machines update to.
 - `install.sh`: idempotent installer (default role `both`). Builds bbcp from the pinned ICRAR commit.
 - `config/`: sysctl tuning (BBR, fq, 64 MB buffers), polkit rule for udisks, systemd unit template.
 
