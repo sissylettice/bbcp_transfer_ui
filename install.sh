@@ -79,7 +79,7 @@ if [ -r /etc/os-release ]; then
 fi
 
 say "Installing packages"
-PKGS=(build-essential git python3 openssh-server iperf3 ethtool cifs-utils zlib1g-dev libssl-dev cockpit curl)
+PKGS=(build-essential git python3 openssh-server iperf3 ethtool cifs-utils zlib1g-dev libssl-dev cockpit curl nftables)
 [ "$IS_SENDER" = 1 ] && PKGS+=(udisks2)
 [ "$WITH_RCLONE" = 1 ] && PKGS+=(rclone)
 run apt-get update
@@ -199,6 +199,8 @@ if [ "$IS_SENDER" = 1 ]; then
 fi
 if [ "$IS_RECEIVER" = 1 ]; then
   echo
-  echo "On the receiver: allow SSH (22) and bbcp (5031) through the firewall from the sender only."
+  echo "Other sites reach this machine on TCP 5030 (SSH, redirected to 22), 5031 (bbcp) and 5032 (iperf3)."
+  echo "With a public address on its own port, use Setup > Network mode > WAN: only the other sites get in there."
+  echo "Behind a router instead: forward TCP 5030-5032 to this machine, from the other sites only if you can."
 fi
 echo "Mount NAS shares from the page (Network shares, under the drive list); test speeds and change settings under Setup."

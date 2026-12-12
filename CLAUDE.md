@@ -43,6 +43,37 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   rewrites only that line; the page switches in memory at once). Allowed: 8-128 printable ASCII, no quotes or
   backslash, no edge spaces, so systemd's EnvironmentFile reads it back unchanged (verified with systemd-run).
 - Names used in docs: "sender" and "receiver", not city names.
+- Sites, site switcher, LAN/WAN mode (built 2026-12-12; plan in memory). `~/.config/transfer-ui/sites.json` (same on
+  every site; merged per entry, pushed with ssh `cat`). `/site/<name>/...` relays to that site's page through
+  an `ssh -N -L` tunnel (ControlMaster=no) with `X-Peer-Token` (its `peer_token`, read over ssh; accepted only from
+  127.0.0.1). Ports: base 5030 = SSH, 5031 = bbcp data (`-Z p:p`, applies on the receiver, verified), 5032 = iperf3.
+  Every machine's helper loads nftables table `inet transfer_ui` with `tcp dport 5030 redirect to :22` in BOTH modes
+  (no sshd/ssh.socket edits); WAN mode adds an input filter on the chosen iface (peers sets, `ct status dnat` for the
+  redirected SSH, counter drop). Page writes `~/.ssh/config.d/transfer-ui.conf` (Host <other sites' WAN> Port 5030),
+  Include line prepended to `~/.ssh/config`. `net_watch` re-applies peers/base when sites.json changes and runs
+  `net ensure` at start. Helper `net apply|keep|revert|status|ensure`, state `/etc/transfer-ui/wan.json` (kept +
+  pending), boot file `wan.nft` = kept only; mode/iface change = pending with timer `transfer-ui-net-revert`.
+  **Timers use `--on-calendar=@<unix>`**: `--on-active` timers are re-armed by every daemon-reload (seen: the revert
+  slipped 36 s after a `systemctl enable`). Auto sites (user asked 2026-12-12): `api_dest` success -> `announce_to` (ssh: writes
+  `~/.config/transfer-ui/joins/<ns>.json` on the other machine with name/user/own public IP + `$SSH_CONNECTION` from/to,
+  echoes `TUIJOIN host from to`); `net_watch` runs `take_joins` and `take_new_keys` (new authorized_keys fp + last
+  password login in the journal, name from key comment). `merge_site` matches by address then name, fills only empty
+  fields; a public IP is used only if observed or on the machine itself (Cloudflare's IP behind NAT is the router).
+  First real try (2026-12-12) failed: the window closed on key-add before the newcomer's next ssh, and its private
+  address went to `lan`, which wasn't a peer. Now: keycheck = passwords off but `# expires` kept (port stays open,
+  keys only) until `net_watch` sees AUTO["added"], applies peers, runs `sshpw off`; peers = all other sites' IPs (LAN
+  and WAN); key-only sites wait 15 s for a join note (better name).
+  No port 22 between sites (user's request): the managed ssh config lists every other site address plus every
+  receiver typed on the page (`ssh_hosts.json`) with Port 5030 + StrictHostKeyChecking accept-new (known_hosts keys
+  are per [host]:port); WAN filter allows SSH only as `tcp dport 22 ct status dnat` (= arrived on 5030).
+  Key back (user asked 2026-12-12): `announce_to` also prints the other machine's `~/.ssh/id_ed25519.pub` (made if
+  missing) as `TUIKEY ...`; `add_auth_key` appends it here (.bak, atomic, 600) and marks it known for take_new_keys.
+  Site `alias` (optional, <=40 chars, no < > or control chars) is display-only; `name` stays the ID (URLs, matching).
+  Sync = `sync_sites` (pull all, `merge_lists`, push to those that differ; `sync_loop`: 3 s after `save_sites`, then
+  every 120 s). Per entry `t` (ms of last change; ties -> higher list `version`), `removed` {name: t} tombstones
+  (90 days), `base_t` for the port. Whole-list newest-wins was replaced 2026-12-12 after aliases didn't sync (51x had
+  no key on 54x; also an unrelated newer list would have wiped them). `same_list` ignores order (else ping-pong). Bench test 2026-12-12 (51x WAN on enp21s0f0, peer 10.1.1.1): ssh 5030,
+  iperf3 5032 (9.4 Gb/s), bbcp OK; 22/8080/9090 dropped; non-peer dropped on 5030; LAN port unaffected; revert OK.
 
 ## bbcp facts (verified on 24.04 / GCC 13, ICRAR fork commit eaa53b6, version 17.12.00.00.0)
 - Needs `ENVCFLAGS="-Dunix -D_BSD -D_ALL_SOURCE -std=gnu++11"` and `LNXLIBS64="-lpthread -lrt -lz -lcrypto"`.
@@ -71,7 +102,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 ## Network gotchas found in testing
 - Two ports on one subnet (1G LAN plus 10G direct) make Linux reply on the wrong port and transfers hang. Give the
   direct 10G link its own subnet (the user used 10.1.1.1 and 10.1.1.2, no gateway) and use those addresses as the destination.
-- Receiver ports: TCP 22 and 5031 from the sender only. Never forward 9090 (Cockpit) or 8080 (page). iperf3 needs 5201.
+- Ports between sites: TCP 5030-5032 (SSH via redirect, bbcp, iperf3); 22 still works on the LAN. Never forward 9090
+  (Cockpit) or 8080 (page): the site switcher relays the page over SSH.
 - Public port 22 is acceptable only with key-only logins, `AllowUsers`, fail2ban, or (better) a source-IP restriction or VPN.
 
 ## Bench machines (both send and receive; call them by hostname)
@@ -90,8 +122,12 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 ## Open items
 - Real WAN test at 10G (65 to 80 ms): confirm BBR and buffers, raise `--streams` if below 3 Gbps, check shared uplink.
 - Both LAN machines allowed SSH password logins (no fail2ban). Turn them off on any machine whose port 22 is forwarded:
-  Setup > SSH password logins, normally off; "Turn on for 5 minutes" (helper `sshpw on` writes `# expires <unix>` and
-  starts transient root timer `transfer-ui-sshpw-off` running `sshpw expire` = forced off; the page runs the same check
+  Setup > SSH password logins, normally off; "Turn on for 1 minute" (user's choice 2026-12-12; helper `sshpw on` writes
+  `# expires <unix>`, `# keys-file`, `# keys N` and starts transient root timer `transfer-ui-sshpw-off` running
+  `sshpw expire` = forced off, plus path unit `transfer-ui-sshpw-newkey` (PathModified=authorized_keys) running
+  `sshpw keycheck` = off once the key count rises. In WAN mode the window adds `tcp dport 22 accept` (anyone; covers
+  the 5030 redirect) to the live nft table only, never the boot file: user chose "anyone" so unlisted new sites can
+  register; the page runs the same check
   at start for reboots). Helper `sshpw status|on|off|expire` writes `sshd_config.d/05-transfer-ui.conf`, which wins
   because sshd takes the first value and the Include is at the top; checked with `sshd -t`, rolled back on failure;
   "off" refused when the user has no authorized key). Setup also lists `~/.ssh/authorized_keys` (no root needed: the

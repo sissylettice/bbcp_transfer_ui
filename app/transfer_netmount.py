@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Root helper for the transfer page: add, mount, unmount and remove SMB (CIFS) shares under /mnt,
-turn SSH password logins on or off, and set the transfer page's password.
+turn SSH password logins on or off, set the transfer page's password, and switch LAN/WAN mode (firewall).
 
 Installed as /usr/local/sbin/transfer-netmount (root:root, 755). The page runs it through sudo, allowed by
 /etc/sudoers.d/transfer-netmount:  <user> ALL=(root) NOPASSWD: /usr/local/sbin/transfer-netmount
@@ -14,14 +14,21 @@ belong to the user who ran sudo. Only units this helper wrote (first line is the
   transfer-netmount unmount NAME
   transfer-netmount remove NAME
   transfer-netmount forceunmount PATH   cut off any CIFS/NFS mount under /mnt or /media whose server is gone
-  transfer-netmount sshpw status|on|off|expire
-                     SSH password logins: on = for 5 minutes, then a timer runs "expire" (forced off);
-                     off = keys only, refused if the user has no key
+  transfer-netmount sshpw status|on|off|expire|keycheck
+                     SSH password logins: on = for 1 minute, then a timer runs "expire" (forced off), or
+                     sooner: a path watcher runs "keycheck" when authorized_keys changes and turns them off
+                     once a new key is there. In WAN mode the window also opens SSH (the base port; 22 stays
+                     closed) on the WAN port to anyone. off = keys only, refused if the user has no key
+  transfer-netmount net status|keep|revert|ensure
+  transfer-netmount net apply    JSON on stdin: mode (lan|wan), iface, base, peers
+                     LAN/WAN mode (nftables table inet transfer_ui, boot unit transfer-ui-firewall.service).
+                     A mode change goes back by itself after 60 s unless "keep" follows.
   transfer-netmount uipass       JSON on stdin: password   (the page's own login, in /etc/transfer-ui.env)
   transfer-netmount check
 Prints one JSON object. Exit 0 on success, 1 on error ({"error": "..."}).
 """
 import ctypes
+import ipaddress
 import json
 import os
 import pwd
@@ -98,21 +105,54 @@ def force_unmount(path):
     return {"ok": True}
 
 
-SSH_WINDOW = 300                        # seconds password logins stay on after "Turn on"
+SSH_WINDOW = 60                         # seconds password logins stay on after "Turn on"
 OFF_TIMER = "transfer-ui-sshpw-off"     # transient systemd timer that turns them off again
+KEY_WATCH = "transfer-ui-sshpw-newkey"  # transient path unit: off as soon as a new key arrives
 HELPER = "/usr/local/sbin/transfer-netmount"
+
+
+def sshd_notes():
+    """The "# key value" lines of the managed file (expires, keys-file, keys)."""
+    out = {}
+    try:
+        with open(SSHD_CONF) as f:
+            for ln in f:
+                p = ln.split(None, 2)
+                if len(p) == 3 and p[0] == "#" and p[1] in ("expires", "keys-file", "keys"):
+                    out[p[1]] = p[2].strip()
+    except OSError:
+        pass
+    return out
 
 
 def ssh_expires():
     """Unix time the page's "on" window ends (written into the managed file), or None."""
     try:
-        with open(SSHD_CONF) as f:
-            for ln in f:
-                if ln.startswith("# expires "):
-                    return int(ln.split()[2])
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+        return int(sshd_notes()["expires"])
+    except (KeyError, ValueError):
+        return None
+
+
+def ssh_window_open():
+    e = ssh_expires()
+    return bool(e and e > time.time())
+
+
+def user_keys():
+    """(authorized_keys path, number of keys) of the user who ran sudo, or (None, 0)."""
+    uid = os.environ.get("SUDO_UID", "")
+    if not uid.isdigit():
+        return None, 0
+    path = os.path.join(pwd.getpwuid(int(uid)).pw_dir, ".ssh", "authorized_keys")
+    return path, count_keys(path)
+
+
+def count_keys(path):
+    try:
+        with open(path) as f:
+            return sum(1 for ln in f if KEY_RE.match(ln.strip()))
+    except OSError:
+        return 0
 
 
 def ssh_status():
@@ -122,21 +162,17 @@ def ssh_status():
     eff = dict(ln.split(" ", 1) for ln in r.stdout.splitlines() if " " in ln)
     passwords = eff.get("passwordauthentication") == "yes" or eff.get("kbdinteractiveauthentication") == "yes"
     uid = os.environ.get("SUDO_UID", "")
-    user, keys = "", 0
-    if uid.isdigit():
-        pw = pwd.getpwuid(int(uid))
-        user = pw.pw_name
-        try:
-            with open(os.path.join(pw.pw_dir, ".ssh", "authorized_keys")) as f:
-                keys = sum(1 for ln in f if KEY_RE.match(ln.strip()))
-        except OSError:
-            pass
+    user = pwd.getpwuid(int(uid)).pw_name if uid.isdigit() else ""
+    _path, keys = user_keys()
+    cur = read_net()
+    wan = (cur["pending"] or cur["kept"])["mode"] == "wan"
     return {"ok": True, "passwords": passwords, "user": user, "keys": keys,
-            "managed": os.path.exists(SSHD_CONF), "expires": ssh_expires() if passwords else None,
-            "now": int(time.time())}
+            "managed": os.path.exists(SSHD_CONF), "expires": ssh_expires() if ssh_window_open() else None,
+            "now": int(time.time()), "window": SSH_WINDOW, "wan": wan,
+            "wan_open": wan and ssh_window_open()}
 
 
-def write_sshd(on, expires=None):
+def write_sshd(on, expires=None, notes=""):
     old = None
     try:
         with open(SSHD_CONF) as f:
@@ -145,7 +181,7 @@ def write_sshd(on, expires=None):
         pass
     with open(SSHD_CONF, "w") as f:
         f.write("# managed by transfer-ui (Setup > SSH password logins)\n"
-                + (f"# expires {expires}\n" if expires else "")
+                + (f"# expires {expires}\n" if expires else "") + notes
                 + f"PasswordAuthentication {'yes' if on else 'no'}\nKbdInteractiveAuthentication no\n")
     os.chmod(SSHD_CONF, 0o644)
     t = run("sshd", "-t", timeout=20)
@@ -161,22 +197,60 @@ def write_sshd(on, expires=None):
 
 
 def stop_off_timer():
-    run("systemctl", "stop", OFF_TIMER + ".timer", timeout=20)
-    run("systemctl", "reset-failed", OFF_TIMER + ".timer", OFF_TIMER + ".service", timeout=20)
+    run("systemctl", "stop", OFF_TIMER + ".timer", KEY_WATCH + ".path", timeout=20)
+    run("systemctl", "reset-failed", OFF_TIMER + ".timer", OFF_TIMER + ".service", KEY_WATCH + ".path",
+        KEY_WATCH + ".service", timeout=20)
+
+
+def wan_ssh(open_):
+    """Open (window on) or close SSH to anyone on the WAN port. Only matters in WAN mode."""
+    st = read_net()
+    cur = st["pending"] or st["kept"]
+    if cur["mode"] == "wan":
+        nft_load(cur, ssh_open=open_)
 
 
 def ssh_on():
     """Allow password logins for SSH_WINDOW seconds. A transient root timer turns them off again, so it happens
     even if the page is stopped; the expiry in the file covers a reboot (the page checks it when it starts)."""
     expires = int(time.time()) + SSH_WINDOW
-    write_sshd(True, expires)
+    kpath, keys = user_keys()
+    write_sshd(True, expires, f"# keys-file {kpath}\n# keys {keys}\n" if kpath else "")
     stop_off_timer()
-    r = run("systemd-run", f"--unit={OFF_TIMER}", f"--on-active={SSH_WINDOW}", "--timer-property=AccuracySec=1s",
+    # A fixed time, not --on-active: systemd re-arms relative timers on every daemon-reload (apt, enable, ...).
+    r = run("systemd-run", f"--unit={OFF_TIMER}", f"--on-calendar=@{expires}", "--timer-property=AccuracySec=1s",
             "--description=Turn SSH password logins off again (transfer page)", HELPER, "sshpw", "expire",
             timeout=30)
     if r.returncode != 0:                       # no timer, no "on": never leave passwords on without an end
         write_sshd(False)
-        raise Fail("could not start the 5-minute timer, so password logins stay off: " + r.stderr.strip())
+        raise Fail("could not start the 1-minute timer, so password logins stay off: " + r.stderr.strip())
+    if kpath:                   # close early once the new machine's key is in (ssh-copy-id, Connect)
+        run("systemd-run", f"--unit={KEY_WATCH}", f"--path-property=PathModified={kpath}",
+            "--description=Turn SSH password logins off once a new key is added (transfer page)",
+            HELPER, "sshpw", "keycheck", timeout=30)
+    try:
+        wan_ssh(True)
+    except Fail:
+        ssh_off(force=True)
+        raise
+    return ssh_status()
+
+
+def ssh_keycheck():
+    """Run by the path watcher: off as soon as authorized_keys has more keys than when the window opened."""
+    n = sshd_notes()
+    if not ssh_window_open():
+        return ssh_status()
+    try:
+        before = int(n["keys"])
+    except (KeyError, ValueError):
+        return ssh_status()
+    if count_keys(n.get("keys-file", "")) > before:
+        # Passwords off at once. The WAN SSH port stays open (keys only now) until the page has added the new
+        # machine as a site, so it is let in as a peer; the page then runs "off". The timer closes it anyway.
+        print("new SSH key added: password logins off", file=sys.stderr)
+        write_sshd(False, ssh_expires())
+        run("systemctl", "stop", KEY_WATCH + ".path", timeout=20)
     return ssh_status()
 
 
@@ -186,9 +260,253 @@ def ssh_off(force=False):
     if not force and ssh_status()["keys"] == 0:
         raise Fail("this user has no SSH keys in ~/.ssh/authorized_keys; add one first, or nobody could log "
                    "in over SSH")
-    write_sshd(False)
-    stop_off_timer()
+    try:
+        wan_ssh(False)
+    finally:
+        try:
+            write_sshd(False)
+        finally:
+            stop_off_timer()
     return ssh_status()
+
+
+# ---------------------------------------------------------------- LAN / WAN mode (nftables)
+# Both modes: TCP <base> is redirected to this machine's sshd (port 22), so other sites can always use
+# base, base+1 (bbcp data) and base+2 (iperf3). WAN mode adds a filter on the WAN port: only the other sites'
+# public addresses get in, and only on those three ports; everything else arriving there is dropped.
+# A mode change is "pending" for REVERT_AFTER seconds (a root timer undoes it) until the page says "keep".
+# The boot file only ever holds the kept setting, so a reboot during the test also goes back.
+NET_DIR = "/etc/transfer-ui"
+NET_STATE = NET_DIR + "/wan.json"
+NET_BOOT = NET_DIR + "/wan.nft"
+NET_UNIT_NAME = "transfer-ui-firewall.service"
+NET_UNIT = UNIT_DIR + "/" + NET_UNIT_NAME
+REVERT_TIMER = "transfer-ui-net-revert"
+REVERT_AFTER = 60
+NFT = "/usr/sbin/nft"
+IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$")
+NET_DEFAULT = {"mode": "lan", "iface": "", "base": 5030, "peers": []}
+NET_UNIT_TEXT = f"""{MARK}
+[Unit]
+Description=Transfer page firewall (LAN/WAN mode, ports for other sites)
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+ConditionPathExists={NET_BOOT}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={NFT} -f {NET_BOOT}
+
+[Install]
+WantedBy=sysinit.target
+"""
+
+
+def clean_net(d):
+    if not isinstance(d, dict):
+        raise Fail("bad input")
+    mode = d.get("mode")
+    if mode not in ("lan", "wan"):
+        raise Fail("mode must be lan or wan")
+    try:
+        base = int(d.get("base", 5030))
+    except (TypeError, ValueError):
+        raise Fail("bad port")
+    if not 1024 <= base <= 65533:
+        raise Fail("ports must be 1024 to 65535")
+    iface = str(d.get("iface") or "")
+    if iface and (not IFACE_RE.match(iface) or iface == "lo"):
+        raise Fail("bad network port name")
+    if mode == "wan":
+        if not iface:
+            raise Fail("choose the WAN network port")
+        if not os.path.isdir("/sys/class/net/" + iface):
+            raise Fail(f"there is no network port {iface}")
+    peers = []
+    for p in (d.get("peers") or [])[:32]:
+        try:
+            a = ipaddress.ip_address(str(p))
+        except ValueError:
+            raise Fail(f"{p} is not an IP address")
+        if a.is_loopback or a.is_unspecified or a.is_multicast:
+            raise Fail(f"{p} cannot be a site address")
+        if str(a) not in peers:
+            peers.append(str(a))
+    return {"mode": mode, "iface": iface, "base": base, "peers": sorted(peers)}
+
+
+def read_net():
+    try:
+        with open(NET_STATE) as f:
+            st = json.load(f)
+        kept = clean_net(st.get("kept") or NET_DEFAULT)
+        pending = clean_net(st["pending"]) if st.get("pending") else None
+        return {"kept": kept, "pending": pending, "until": int(st.get("until") or 0) if pending else 0}
+    except (OSError, ValueError, Fail, AttributeError):
+        return {"kept": dict(NET_DEFAULT), "pending": None, "until": 0}
+
+
+def write_atomic(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def save_net(st):
+    write_atomic(NET_STATE, json.dumps(st, indent=1) + "\n")      # no secrets: the page reads it
+
+
+def ruleset(c, ssh_open=False):
+    b = c["base"]
+    out = ["# " + MARK[2:] + f": {c['mode'].upper()} mode", "table inet transfer_ui {}",
+           "delete table inet transfer_ui", "table inet transfer_ui {",
+           "  chain prerouting {", "    type nat hook prerouting priority dstnat; policy accept;",
+           f"    tcp dport {b} redirect to :22", "  }"]
+    if c["mode"] == "wan":
+        v4 = [p for p in c["peers"] if ":" not in p]
+        v6 = [p for p in c["peers"] if ":" in p]
+        for name, typ, els in (("peers4", "ipv4_addr", v4), ("peers6", "ipv6_addr", v6)):
+            out += [f"  set {name} {{", f"    type {typ};"] + \
+                   ([f"    elements = {{ {', '.join(els)} }}"] if els else []) + ["  }"]
+        out += ["  chain input {", "    type filter hook input priority filter - 10; policy accept;",
+                f'    iifname != "{c["iface"]}" accept',
+                "    ct state established,related accept",
+                "    ct state invalid drop",
+                "    meta l4proto ipv6-icmp accept",
+                "    icmp type echo-request limit rate 10/second accept",
+                "    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept",
+                "    udp sport 67 udp dport 68 accept",
+                "    udp sport 547 udp dport 546 accept",
+                "    ip saddr @peers4 tcp dport 22 ct status dnat accept",     # only via the base port:
+                "    ip6 saddr @peers6 tcp dport 22 ct status dnat accept",    # 22 itself stays closed
+                f"    ip saddr @peers4 tcp dport {{ {b + 1}, {b + 2} }} accept",
+                f"    ip6 saddr @peers6 tcp dport {{ {b + 1}, {b + 2} }} accept"] + \
+               (["    tcp dport 22 ct status dnat accept comment \"SSH password window: anyone, base port\""]
+                if ssh_open else []) + ["    counter drop", "  }"]
+    return "\n".join(out + ["}"]) + "\n"
+
+
+def nft_load(c, ssh_open=None):
+    """Replace the live table with config c (checked first; on any error the old table stays). SSH is open to
+    anyone on the WAN port while a password window is on (never in the boot file)."""
+    text = ruleset(c, ssh_window_open() if ssh_open is None else ssh_open)
+    tmp = NET_DIR + "/wan.nft.try"
+    write_atomic(tmp, text, 0o600)
+    try:
+        r = run(NFT, "-c", "-f", tmp, timeout=20)
+        if r.returncode != 0:
+            raise Fail("firewall rules rejected, nothing changed: " + r.stderr.strip()[-300:])
+        r = run(NFT, "-f", tmp, timeout=20)
+        if r.returncode != 0:
+            raise Fail("could not load the firewall rules: " + r.stderr.strip()[-300:])
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return text
+
+
+def net_boot_file(c):
+    write_atomic(NET_BOOT, ruleset(c), 0o600)
+    unit_ok = False
+    try:
+        with open(NET_UNIT) as f:
+            unit_ok = f.read() == NET_UNIT_TEXT
+    except OSError:
+        pass
+    if not unit_ok:
+        write_atomic(NET_UNIT, NET_UNIT_TEXT)
+        run("systemctl", "daemon-reload")
+    if run("systemctl", "is-enabled", NET_UNIT_NAME, timeout=20).stdout.strip() != "enabled":
+        run("systemctl", "enable", NET_UNIT_NAME, timeout=30)          # enable also reloads systemd
+
+
+def stop_revert_timer():
+    run("systemctl", "stop", REVERT_TIMER + ".timer", timeout=20)
+    run("systemctl", "reset-failed", REVERT_TIMER + ".timer", REVERT_TIMER + ".service", timeout=20)
+
+
+def net_status():
+    st = read_net()
+    live = run(NFT, "list", "table", "inet", "transfer_ui", timeout=20)
+    m = re.search(r"counter packets (\d+) bytes (\d+) drop", live.stdout)
+    return {"ok": True, **st, "now": int(time.time()), "live": live.returncode == 0,
+            "live_mode": "wan" if "chain input" in live.stdout else ("lan" if live.returncode == 0 else None),
+            "dropped": int(m.group(1)) if m else 0}
+
+
+def risky(a, b):
+    """True if going from a to b could cut this machine off (so it is tried for a minute first)."""
+    return a["mode"] != b["mode"] or (b["mode"] == "wan" and a["iface"] != b["iface"])
+
+
+def net_apply(data):
+    st = read_net()
+    new = clean_net(data)
+    cur = st["pending"] or st["kept"]
+    if not risky(cur, new):                         # peers or ports only: applied and kept at once
+        if st["pending"]:
+            st["pending"] = new
+            st["kept"] = {**st["kept"], "peers": new["peers"], "base": new["base"]}
+        else:
+            st["kept"] = new
+        nft_load(new)
+        net_boot_file(st["kept"])
+        save_net(st)
+        return net_status()
+    stop_revert_timer()
+    if new == st["kept"]:                           # going back to the kept setting: no test needed
+        nft_load(new)
+        save_net({**st, "pending": None, "until": 0})
+        return net_status()
+    nft_load(new)
+    until = int(time.time()) + REVERT_AFTER
+    save_net({**st, "pending": new, "until": until})
+    r = run("systemd-run", f"--unit={REVERT_TIMER}", f"--on-calendar=@{until}",       # fixed time (see ssh_on)
+            "--timer-property=AccuracySec=1s",
+            "--description=Undo the transfer page's network mode change unless it was kept",
+            HELPER, "net", "revert", timeout=30)
+    if r.returncode != 0:                           # no timer, no test: never leave an untested change
+        net_revert()
+        raise Fail("could not start the 1-minute timer, so nothing changed: " + r.stderr.strip())
+    if not os.path.exists(NET_BOOT):
+        net_boot_file(st["kept"])
+    return net_status()
+
+
+def net_keep():
+    st = read_net()
+    stop_revert_timer()
+    if st["pending"]:
+        st = {"kept": st["pending"], "pending": None, "until": 0}
+        save_net(st)
+    net_boot_file(st["kept"])
+    return net_status()
+
+
+def net_revert():
+    st = read_net()
+    stop_revert_timer()
+    nft_load(st["kept"])
+    save_net({"kept": st["kept"], "pending": None, "until": 0})
+    return net_status()
+
+
+def net_ensure():
+    """At page start: undo a test that outlived its minute, and make sure the rules and boot unit are in place."""
+    st = read_net()
+    if st["pending"] and st["until"] <= time.time():
+        return net_revert()
+    nft_load(st["pending"] or st["kept"])
+    net_boot_file(st["kept"])
+    return net_status()
 
 
 UI_ENV = "/etc/transfer-ui.env"
@@ -380,9 +698,17 @@ def main():
         if not isinstance(data, dict):
             raise Fail("bad input")
         return add(data)
-    if len(args) == 2 and args[0] == "sshpw" and args[1] in ("status", "on", "off", "expire"):
-        return {"status": ssh_status, "on": ssh_on, "off": ssh_off,
+    if len(args) == 2 and args[0] == "sshpw" and args[1] in ("status", "on", "off", "expire", "keycheck"):
+        return {"status": ssh_status, "on": ssh_on, "off": ssh_off, "keycheck": ssh_keycheck,
                 "expire": lambda: ssh_off(force=True)}[args[1]]()
+    if args == ["net", "apply"]:
+        try:
+            data = json.loads(sys.stdin.read(65536) or "{}")
+        except ValueError:
+            raise Fail("bad input")
+        return net_apply(data)
+    if len(args) == 2 and args[0] == "net" and args[1] in ("status", "keep", "revert", "ensure"):
+        return {"status": net_status, "keep": net_keep, "revert": net_revert, "ensure": net_ensure}[args[1]]()
     if len(args) == 2 and args[0] == "forceunmount":
         return force_unmount(args[1])
     if len(args) == 2 and args[0] in ("mount", "unmount", "remove"):
@@ -394,7 +720,7 @@ def main():
         else:
             stop(unit, where)
         return {"ok": True}
-    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|forceunmount PATH|sshpw status|on|off|expire|uipass|check")
+    raise Fail("usage: transfer-netmount add|mount NAME|unmount NAME|remove NAME|forceunmount PATH|sshpw status|on|off|expire|keycheck|net status|apply|keep|revert|ensure|uipass|check")
 
 
 if __name__ == "__main__":

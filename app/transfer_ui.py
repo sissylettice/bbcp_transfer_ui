@@ -65,6 +65,7 @@ import logging
 import os
 import re
 import shlex
+import secrets
 import shutil
 import signal
 import socket
@@ -75,6 +76,8 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
+import ipaddress
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 
@@ -413,12 +416,16 @@ def test_link():
              "note": note + ("" if ok else " (below 10G: wrong port, cable or switch?)")}]
 
 
+def iperf_port():
+    return load_sites()["base_port"] + 2
+
+
 def _iperf(reverse):
-    srv = subprocess.Popen(["ssh", *SSH_OPTS, CFG.host, "timeout 45 iperf3 -s -1"],
+    srv = subprocess.Popen(["ssh", *SSH_OPTS, CFG.host, f"timeout 45 iperf3 -s -1 -p {iperf_port()}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     time.sleep(2)
     try:
-        r = subprocess.run(["iperf3", "-c", CFG.ssh_host, "-P", "8", "-t", "10", "-J"] +
+        r = subprocess.run(["iperf3", "-c", CFG.ssh_host, "-p", str(iperf_port()), "-P", "8", "-t", "10", "-J"] +
                            (["-R"] if reverse else []), capture_output=True, text=True, timeout=60)
         try:
             j = json.loads(r.stdout)
@@ -442,7 +449,7 @@ def test_net():
         mbs, err = _iperf(rev)
         out.append(_res(label, mbs, err or "8 streams, 10 s", ok=mbs is not None))
         if mbs is None:
-            out[-1]["note"] += "  (receiver needs iperf3 installed and TCP port 5201 reachable)"
+            out[-1]["note"] += f"  (receiver needs iperf3 installed and TCP port {iperf_port()} reachable)"
             break
     return out
 
@@ -541,7 +548,7 @@ done; echo ---; ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true""".replace("NETTYPE
 def remote_shares(host):
     """Network shares (CIFS/NFS) and drives mounted on the receiver, offered as destination folders.
     Shares opened in the Files app (gvfs) are listed separately: bbcp cannot write to them."""
-    host = norm_host(host)
+    host = remember_ssh_host(norm_host(host))
     try:
         r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host, REMOTE_MOUNTS_SH],
                            capture_output=True, text=True, timeout=30)
@@ -627,7 +634,7 @@ def api_copy_key(body):
     First tries the key alone (saving the receiver's host key if it is new). If that isn't enough, logs in once
     with the receiver's password, given to ssh through SSH_ASKPASS in the environment (never argv, never saved),
     and appends this machine's public key to the receiver's ~/.ssh/authorized_keys."""
-    host = norm_host(body.get("host", ""))
+    host = remember_ssh_host(norm_host(body.get("host", "")))
     password = str(body.get("password", ""))
     base = ["ssh", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
 
@@ -644,7 +651,7 @@ def api_copy_key(body):
     if "IDENTIFICATION HAS CHANGED" in err:
         raise ValueError(f"the receiver's host key has changed since this machine last connected (reinstalled? "
                          f"or a different machine at that address). If expected, remove the old key here with: "
-                         f"ssh-keygen -R {host.rpartition('@')[2]}")
+                         f"ssh-keygen -R '[{host.rpartition('@')[2]}]:{load_sites()['base_port']}'")
     if "Permission denied" not in err:
         raise ValueError((err.strip() or "cannot reach " + host)[-300:])
     if "password" not in err and "keyboard-interactive" not in err:
@@ -689,7 +696,7 @@ def api_copy_key(body):
 
 def api_dest(body):
     """Change the receiver (user@ip) and/or folder from the page, after testing it."""
-    host = norm_host(body.get("host", ""))
+    host = remember_ssh_host(norm_host(body.get("host", "")))
     folder = str(body.get("folder", "")).strip().rstrip("/") or "/"
     if not folder.startswith("/") or any(c in folder for c in "\n\r\0"):
         raise ValueError("folder must be a full path starting with /")
@@ -732,6 +739,7 @@ def api_dest(body):
         found = remote_shares(host)
     except ValueError:
         found = None
+    threading.Thread(target=announce_to, args=(host,), daemon=True).start()
     return {"ok": True, "dest": CFG.dest, "host": host, "folder": folder, "found": found}
 
 
@@ -933,7 +941,7 @@ def api_shares(action, body):
 
 # ------------------------------------------------------ SSH password logins (via root helper)
 def ssh_window_check():
-    """At start: if a 5-minute password window ended while the machine was off or the timer was lost, close it."""
+    """At start: if a password window ended while the machine was off or the timer was lost, close it."""
     time.sleep(10)
     if not os.path.exists(NETMOUNT):
         return
@@ -941,7 +949,7 @@ def ssh_window_check():
         st = netmount(["sshpw", "status"], timeout=30)
         if st.get("passwords") and st.get("expires") and st["expires"] <= st.get("now", time.time()):
             netmount(["sshpw", "expire"], timeout=60)
-            log.warning("SSH password logins were still on after their 5 minutes ended; turned them off")
+            log.warning("SSH password logins were still on after their window ended; turned them off")
     except ValueError:
         pass                    # helper from before this feature, or no sudo rule: nothing to check
 
@@ -960,6 +968,818 @@ def api_ssh(body=None):
     res = call(["sshpw", "on" if on else "off"], 60)
     log.warning("SSH password logins turned %s from the page", "on" if on else "off")
     return res
+
+
+# ------------------------------------------------- sites (shared list), peer token, site switcher
+# One list of all sites (up to a handful of machines that send to each other), the same on every machine.
+# Edited on any machine; "Sync" sends the newest version (highest "version") to all of them over SSH.
+CONF_DIR = os.path.expanduser("~/.config/transfer-ui")
+SITES_FILE = os.path.join(CONF_DIR, "sites.json")
+TOKEN_FILE = os.path.join(CONF_DIR, "peer_token")
+SITE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+ADDR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+SITES_LOCK = threading.Lock()
+SITE_PATH_RE = re.compile(r"^/site/([A-Za-z0-9][A-Za-z0-9_-]{0,31})(/.*)?$")
+TUNNELS = {}                    # site name -> {"proc", "port", "host"}
+TUNNEL_LOCK = threading.Lock()
+PEER_TOKENS = {}                # site name -> that site's peer token (read over ssh)
+
+
+def html_escape(t):
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;")
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_private(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def peer_token():
+    """Random token other sites use when they relay this page (they read it over ssh, so only machines that can
+    already log in here as this user can use it). Accepted only on connections from 127.0.0.1 (the tunnel)."""
+    tok = ""
+    try:
+        with open(TOKEN_FILE) as f:
+            tok = f.read().strip()
+    except OSError:
+        pass
+    if len(tok) < 32:
+        tok = secrets.token_urlsafe(32)
+        write_private(TOKEN_FILE, tok + "\n")
+    return tok
+
+
+def my_addresses():
+    ips = set()
+    try:
+        r = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True, timeout=5)
+        for ln in r.stdout.splitlines():
+            p = ln.split()
+            if len(p) > 3 and p[2] in ("inet", "inet6"):
+                ips.add(p[3].split("/")[0])
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ips
+
+
+def clean_sites(data):
+    """Check a sites list (from the page or from another site) and return it in standard form."""
+    if not isinstance(data, dict) or not isinstance(data.get("sites"), list):
+        raise ValueError("bad sites list")
+    base = int(data.get("base_port", 5030))
+    if not 1024 <= base <= 65533:
+        raise ValueError("base port must be 1024 to 65533 (it uses base, base+1 and base+2)")
+    out, names = [], set()
+    for x in data["sites"][:16]:
+        name = str(x.get("name", "")).strip()
+        user = str(x.get("user", "")).strip() or "ustv"
+        lan, wan = str(x.get("lan", "")).strip(), str(x.get("wan", "")).strip()
+        if not SITE_NAME_RE.match(name):
+            raise ValueError(f"site name '{name}': letters, digits, _ and - only (up to 32)")
+        if name.lower() in names:
+            raise ValueError(f"two sites are called {name}")
+        if not re.match(r"^[A-Za-z0-9._-]{1,32}$", user):
+            raise ValueError(f"{name}: bad user name")
+        for a in (lan, wan):
+            if a and not ADDR_RE.match(a):
+                raise ValueError(f"{name}: bad address {a}")
+        if not (lan or wan):
+            raise ValueError(f"{name}: give a LAN or a WAN (public) address")
+        alias = " ".join(str(x.get("alias") or "").split())[:40]          # friendly name shown on the page
+        if any(ord(c) < 32 or c in "<>" for c in alias):
+            raise ValueError(f"{name}: the alias may not contain < > or control characters")
+        names.add(name.lower())
+        out.append({"name": name, "alias": alias, "user": user, "lan": lan, "wan": wan,
+                    "t": int(x.get("t") or 0)})                        # last change (ms), for merging
+    removed = {}                                                       # name -> when removed (ms)
+    rm = data.get("removed")
+    for k, v in (rm.items() if isinstance(rm, dict) else []):
+        if SITE_NAME_RE.match(str(k)) and isinstance(v, (int, float)) and v > time.time() * 1000 - 90 * 86400e3:
+            removed[str(k).lower()] = int(v)
+    return {"version": int(data.get("version", 0)), "base_port": base, "base_t": int(data.get("base_t") or 0),
+            "sites": out, "removed": removed}
+
+
+SITE_FIELDS = ("alias", "user", "lan", "wan")
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def merge_lists(lists):
+    """Combine sites lists from several machines: per site the most recently changed entry wins; a removal
+    wins over entries older than it. So edits made on different sites don't overwrite each other."""
+    removed, best, rank, order = {}, {}, {}, []
+    for d in lists:
+        for k, t in d.get("removed", {}).items():
+            removed[k] = max(t, removed.get(k, 0))
+        for x in d["sites"]:
+            k = x["name"].lower()
+            r = (x["t"], d["version"])          # equal times (entries saved before times were kept): newer list
+            if k not in best:
+                order.append(k)
+            if k not in best or r > rank[k]:
+                best[k], rank[k] = x, r
+    base = max(lists, key=lambda d: d.get("base_t", 0))
+    return {"version": max(d["version"] for d in lists), "base_port": base["base_port"],
+            "base_t": base.get("base_t", 0),
+            "sites": [best[k] for k in order if best[k]["t"] > removed.get(k, -1)],
+            "removed": {k: t for k, t in removed.items() if k not in best or best[k]["t"] <= t}}
+
+
+def same_list(a, b):
+    key = lambda d: json.dumps([d["base_port"], sorted(d["sites"], key=lambda x: x["name"].lower()),
+                                d.get("removed", {})], sort_keys=True)                   # order doesn't matter
+    return key(a) == key(b)
+
+
+def load_sites():
+    try:
+        return clean_sites(read_json(SITES_FILE, {"version": 0, "base_port": 5030, "sites": []}))
+    except (ValueError, TypeError):
+        return {"version": 0, "base_port": 5030, "base_t": 0, "sites": [], "removed": {}}
+
+
+def save_sites(data):
+    """Write the list here (caller holds SITES_LOCK) and sync it to the other sites a moment later."""
+    write_private(SITES_FILE, json.dumps({**data, "version": max(data["version"], now_ms())}, indent=1) + "\n")
+    SYNC["due"] = time.time() + 3
+
+
+def self_site(sites, mine=None):
+    mine = my_addresses() if mine is None else mine
+    host = socket.gethostname().lower()
+    for x in sites["sites"]:
+        if x["lan"] in mine or x["wan"] in mine:
+            return x
+    return next((x for x in sites["sites"] if x["name"].lower() == host), None)
+
+
+NET_STATE_FILE = "/etc/transfer-ui/wan.json"     # written by the root helper (net apply/keep/revert)
+_NET_CACHE = {"mtime": None, "cur": None}
+
+
+def net_current():
+    """The network mode in force now: {"mode", "iface", "base", "peers"} (a pending test counts)."""
+    try:
+        mt = os.stat(NET_STATE_FILE).st_mtime_ns
+    except OSError:
+        return {"mode": "lan", "iface": "", "base": load_sites()["base_port"], "peers": []}
+    if _NET_CACHE["mtime"] != mt:
+        st = read_json(NET_STATE_FILE, {})
+        cur = st.get("pending") or st.get("kept") or {}
+        _NET_CACHE.update(mtime=mt, cur={"mode": cur.get("mode", "lan"), "iface": cur.get("iface", ""),
+                                         "base": int(cur.get("base", 5030)), "peers": cur.get("peers", [])})
+    return _NET_CACHE["cur"]
+
+
+def wan_mode():
+    return net_current()["mode"] == "wan"
+
+
+def site_ssh(x, sites=None):
+    """(user@address, port) for reaching site x from here: its public (WAN) address on the base port in WAN mode
+    (or when it has no LAN address), otherwise its LAN address; always on the base port, which every site
+    redirects to its sshd. ~/.ssh/config.d/transfer-ui.conf gives plain "ssh <address>" (bbcp too) the same port."""
+    sites = sites or load_sites()
+    if x["wan"] and (wan_mode() or not x["lan"]):
+        return f"{x['user']}@{x['wan']}", sites["base_port"]
+    return f"{x['user']}@{x['lan']}", sites["base_port"]          # every site address uses the base port
+
+
+def site_ssh_args(x, sites=None):
+    host, port = site_ssh(x, sites)
+    return ["-p", str(port), host] if port != 22 else [host]
+
+
+def site_label(name):
+    x = next((x for x in load_sites()["sites"] if x["name"] == name), None)
+    return (x["alias"] or x["name"]) if x else name
+
+
+def find_site(name):
+    sites = load_sites()
+    x = next((s for s in sites["sites"] if s["name"] == name), None)
+    if not x:
+        raise ValueError(f"no site called {name}")
+    me = self_site(sites)
+    if me and me["name"] == name:
+        raise ValueError(f"{name} is this machine")
+    return x, sites
+
+
+def api_sites():
+    sites = load_sites()
+    me = self_site(sites)
+    out = []
+    for x in sites["sites"]:
+        host, port = site_ssh(x, sites)
+        out.append({**x, "reach": host, "ssh_port": port, "self": bool(me and x["name"] == me["name"])})
+    return {**sites, "sites": out, "self": me["name"] if me else None, "mode": net_current()["mode"],
+            "sync": SYNC["last"],
+            "hostname": socket.gethostname()}
+
+
+def api_sites_save(body):
+    """Save an edited list here (new version number). Sync sends it to the others."""
+    new = clean_sites({**body, "version": now_ms()})
+    with SITES_LOCK:
+        old, t = load_sites(), now_ms()
+        prev = {x["name"].lower(): x for x in old["sites"]}
+        for x in new["sites"]:
+            o = prev.get(x["name"].lower())
+            x["t"] = o["t"] if o and all(o[f] == x[f] for f in SITE_FIELDS) else t
+        keep = {x["name"].lower() for x in new["sites"]}
+        removed = {**old["removed"], **{k: t for k in prev if k not in keep}}
+        for k in keep:
+            removed.pop(k, None)
+        base_t = old["base_t"] if new["base_port"] == old["base_port"] else t
+        data = {**new, "base_t": base_t, "removed": removed}
+        save_sites(data)
+    log.info("sites list saved (%d sites)", len(data["sites"]))
+    return api_sites()
+
+
+SYNC = {"due": time.time() + 20, "last": None}      # next automatic sync; result of the last one
+
+
+def sync_error(name, err):
+    if "Permission denied (publickey" in err:
+        return (f"this machine has no SSH key on {name} yet, so it can't send changes there ({name} still picks "
+                f"them up when it syncs). Fix: on {name} open Setup > SSH password logins > Turn on, then "
+                f"Connect to {name} from this machine once.")
+    return err[-200:]
+
+
+def sync_sites():
+    """Fetch every other site's list, merge them all (see merge_lists), and send the result to every site whose
+    list differs. Runs a few seconds after a change here, every 2 minutes, and from the Sync button."""
+    sites = load_sites()
+    me = self_site(sites)
+    others = [x for x in sites["sites"] if not me or x["name"] != me["name"]]
+    lists, theirs, report = [sites], {}, {}
+    for x in others:
+        try:
+            r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *site_ssh_args(x, sites),
+                                "cat ~/.config/transfer-ui/sites.json 2>/dev/null || echo '{}'"],
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                report[x["name"]] = sync_error(x["name"], r.stderr.strip() or "cannot reach")
+                continue
+            try:
+                theirs[x["name"]] = clean_sites(json.loads(r.stdout or "{}"))
+                lists.append(theirs[x["name"]])
+            except (ValueError, TypeError):
+                theirs[x["name"]] = None
+            report[x["name"]] = "ok"
+        except subprocess.TimeoutExpired:
+            report[x["name"]] = "timed out"
+    with SITES_LOCK:
+        cur = load_sites()                      # it may have changed while we were fetching
+        merged = merge_lists([cur] + lists[1:])
+        if not same_list(merged, cur):
+            write_private(SITES_FILE, json.dumps({**merged, "version": now_ms()}, indent=1) + "\n")
+    text = json.dumps(merged, indent=1) + "\n"
+    me = self_site(merged)
+    for x in [x for x in merged["sites"] if not me or x["name"] != me["name"]]:
+        if report.get(x["name"], "ok") != "ok" or (theirs.get(x["name"]) and same_list(theirs[x["name"]], merged)):
+            continue
+        try:
+            r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *site_ssh_args(x, merged),
+                                "umask 077; mkdir -p ~/.config/transfer-ui && f=~/.config/transfer-ui/sites.json && "
+                                "cat > \"$f.new\" && mv -f \"$f.new\" \"$f\""],
+                               input=text, capture_output=True, text=True, timeout=20)
+            report[x["name"]] = "ok" if r.returncode == 0 else sync_error(x["name"], r.stderr.strip()
+                                                                          or "could not write")
+        except subprocess.TimeoutExpired:
+            report[x["name"]] = "timed out"
+    SYNC["last"] = {"t": int(time.time()), "report": report}
+    if any(v != "ok" for v in report.values()):
+        log.info("sites list sync: %s", report)
+    return report
+
+
+def sync_loop():
+    while True:
+        time.sleep(1)
+        if time.time() < SYNC["due"]:
+            continue
+        SYNC["due"] = time.time() + 120
+        try:
+            sync_sites()
+        except Exception:  # noqa: BLE001
+            log.exception("sites sync failed")
+
+
+def api_sites_sync(_body):
+    report = sync_sites()
+    SYNC["due"] = time.time() + 120
+    return {**api_sites(), "report": report}
+
+
+# ------------------------------------------------------ LAN / WAN mode (firewall through the root helper)
+SSH_CONF_D = os.path.expanduser("~/.ssh/config.d/transfer-ui.conf")
+SSH_USER_CONF = os.path.expanduser("~/.ssh/config")
+SSH_INCLUDE = "Include config.d/transfer-ui.conf"
+
+
+def wan_hosts(sites):
+    """Every other site's WAN address (as typed: IP or name)."""
+    me = self_site(sites)
+    return [x["wan"] for x in sites["sites"] if x["wan"] and not (me and x["name"] == me["name"])]
+
+
+def wan_peers(sites):
+    """(IP addresses the firewall lets in: every address of every other site, WAN addresses it cannot use
+    because they are not IPs). LAN addresses count too: a site may reach this one through a private link."""
+    ips, bad = [], []
+    me = self_site(sites)
+    for x in sites["sites"]:
+        if x["lan"] and not (me and x["name"] == me["name"]):
+            try:
+                ips.append(str(ipaddress.ip_address(x["lan"])))
+            except ValueError:
+                pass
+    for a in wan_hosts(sites):
+        try:
+            ips.append(str(ipaddress.ip_address(a)))
+        except ValueError:
+            bad.append(a)
+    return sorted(set(ips)), bad
+
+
+SSH_HOSTS_FILE = os.path.join(CONF_DIR, "ssh_hosts.json")   # receivers typed on this page (not in Sites yet)
+SSH_HOSTS_LOCK = threading.Lock()
+
+
+def site_hosts(sites):
+    """Every address of every other site, plus every receiver typed on this page: all of them are reached on the
+    base port (each machine redirects it to its own sshd), so site-to-site SSH never uses port 22."""
+    me = self_site(sites)
+    out = {a for x in sites["sites"] if not (me and x["name"] == me["name"]) for a in (x["lan"], x["wan"]) if a}
+    typed = read_json(SSH_HOSTS_FILE, [])
+    out |= set(typed) if isinstance(typed, list) else set()
+    return sorted(a for a in out - my_addresses() if ADDR_RE.match(a))
+
+
+def remember_ssh_host(host):
+    """A receiver typed on the page (user@addr): reach it on the base port from now on, before connecting."""
+    addr = host.rpartition("@")[2]
+    with SSH_HOSTS_LOCK:
+        known = read_json(SSH_HOSTS_FILE, [])
+        known = known if isinstance(known, list) else []
+        if addr not in known and ADDR_RE.match(addr):
+            write_private(SSH_HOSTS_FILE, json.dumps((known + [addr])[-64:]) + "\n")
+        write_ssh_config(load_sites())
+    return host
+
+
+def write_ssh_config(sites):
+    """Make ssh (and bbcp, which runs ssh) use the base port for every other site and every receiver."""
+    hosts = site_hosts(sites)
+    if not hosts and not os.path.exists(SSH_CONF_D):
+        return
+    text = ("# managed by transfer-ui: other sites and receivers are reached on the transfer SSH port, which\n"
+            "# each machine redirects to its own sshd (so site-to-site SSH never needs port 22). Rewritten when\n"
+            "# the sites list changes. accept-new: the port-22 host key entry doesn't cover [host]:port.\n")
+    if hosts:
+        text += ("Host " + " ".join(hosts) + f"\n    Port {sites['base_port']}\n"
+                 "    StrictHostKeyChecking accept-new\n")
+    try:
+        with open(SSH_CONF_D) as f:
+            same = f.read() == text
+    except OSError:
+        same = False
+    os.makedirs(os.path.dirname(SSH_CONF_D), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(os.path.dirname(SSH_CONF_D)), 0o700)
+    if not same:
+        write_private(SSH_CONF_D, text)
+    try:
+        with open(SSH_USER_CONF) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    if SSH_INCLUDE not in old.splitlines():
+        # Include must come before any Host block, or it only applies inside that block.
+        write_private(SSH_USER_CONF, SSH_INCLUDE + "\n\n" + old)
+        log.info("added '%s' to the top of %s", SSH_INCLUDE, SSH_USER_CONF)
+
+
+def list_ifaces():
+    try:
+        r = subprocess.run(["ip", "-j", "addr", "show"], capture_output=True, text=True, timeout=5)
+        data = json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for d in data:
+        if d.get("ifname") in (None, "lo") or "LOOPBACK" in d.get("flags", []):
+            continue
+        addrs = [a["local"] for a in d.get("addr_info", [])
+                 if a.get("family") == "inet" or (a.get("family") == "inet6" and a.get("scope") == "global")]
+        out.append({"name": d["ifname"], "up": d.get("operstate") == "UP", "addrs": addrs})
+    return out
+
+
+def net_helper(args, payload=None):
+    try:
+        return netmount(["net", *args], payload, timeout=60)
+    except ValueError as e:
+        if str(e).startswith("usage:"):
+            raise ValueError("needs the updated helper on this machine (run install.sh again)")
+        raise
+
+
+def api_net(local_ip=""):
+    sites = load_sites()
+    peers, bad = wan_peers(sites)
+    me = self_site(sites)
+    ifaces = list_ifaces()
+    try:
+        st = net_helper(["status"])
+    except ValueError as e:
+        st = {"error": str(e)}
+    names = {ip: x["alias"] or x["name"] for x in sites["sites"] for ip in (x["lan"], x["wan"]) if ip}
+    return {**st, "ifaces": ifaces, "base": sites["base_port"], "peers_wanted": peers,
+            "peer_names": {ip: names.get(ip, "") for ip in peers}, "not_ip": bad,
+            "self": me["name"] if me else None, "self_wan": me["wan"] if me else "",
+            "via_iface": next((i["name"] for i in ifaces if local_ip in i["addrs"]), "")}
+
+
+def api_net_set(body, local_ip=""):
+    action = body.get("action")
+    if action in ("keep", "revert"):
+        st = net_helper([action])
+        log.warning("network mode: %s (%s mode now)", action, (st.get("kept") or {}).get("mode"))
+        return api_net(local_ip)
+    if action != "apply":
+        raise ValueError("unknown action")
+    mode, iface = body.get("mode"), str(body.get("iface") or "")
+    sites = load_sites()
+    peers, _bad = wan_peers(sites)
+    if mode == "wan":
+        via = next((i for i in list_ifaces() if local_ip in i["addrs"]), None)
+        if via and via["name"] == iface:
+            raise ValueError(f"this page is open through {iface} ({local_ip}), so WAN mode on that port would "
+                             "cut you off. Pick the port that has the public address, or open the page through "
+                             "the LAN port.")
+    st = net_helper(["apply"], {"mode": mode, "iface": iface, "base": sites["base_port"], "peers": peers})
+    log.warning("network mode: trying %s%s for %ds", mode.upper(), f" on {iface}" if mode == "wan" else "",
+                max(0, st.get("until", 0) - st.get("now", 0)))
+    return api_net(local_ip)
+
+
+def net_watch():
+    """Keep the firewall's peer list, the base port and the ssh config in step with the sites list (it also
+    changes when another site syncs to this one), and undo a mode test that outlived its minute."""
+    time.sleep(5)
+    if CFG.host:
+        try:
+            remember_ssh_host(CFG.host)          # the saved receiver: base port too
+        except OSError as e:
+            log.warning("could not write the ssh config: %s", e)
+    helper_ok = os.path.exists(NETMOUNT)
+    if helper_ok:
+        try:
+            net_helper(["ensure"])
+        except ValueError as e:
+            helper_ok = False
+            log.info("network mode not managed here: %s", e)
+    seen = None
+    while True:
+        try:
+            mt = os.stat(SITES_FILE).st_mtime_ns if os.path.exists(SITES_FILE) else 0
+            if mt != seen:
+                sites = load_sites()
+                write_ssh_config(sites)
+                if helper_ok:
+                    cur, (peers, _bad) = net_current(), wan_peers(sites)
+                    if cur["peers"] != peers or cur["base"] != sites["base_port"]:
+                        net_helper(["apply"], {**cur, "base": sites["base_port"], "peers": peers})
+                        log.info("firewall updated from the sites list: peers %s, ports %d-%d",
+                                 ", ".join(peers) or "none", sites["base_port"], sites["base_port"] + 2)
+                seen = mt
+                if AUTO["added"] and helper_ok:
+                    # The machine that just logged in is a site (and so a peer) now: close the SSH window.
+                    AUTO["added"] = False
+                    try:
+                        st = netmount(["sshpw", "status"], timeout=30)
+                        if st.get("expires") or st.get("passwords") and st.get("managed"):
+                            netmount(["sshpw", "off"], timeout=60)
+                            log.info("new site added: SSH password window closed")
+                    except ValueError as e:
+                        log.warning("could not close the SSH window: %s", e)
+        except (OSError, ValueError) as e:
+            log.warning("could not apply the sites list to the firewall/ssh config: %s", e)
+        try:
+            take_joins()
+            take_new_keys()
+        except Exception:  # noqa: BLE001  (never stop the watcher)
+            log.exception("adding sites from logins failed")
+        time.sleep(5)
+
+
+# ------------------------------------------------------ sites added by themselves after a successful login
+JOIN_DIR = os.path.join(CONF_DIR, "joins")       # notes other sites leave here when they Connect to this one
+KNOWN_KEYS = {"fps": None, "waiting": []}         # fingerprints already seen; keys waiting for a join note
+AUTO = {"added": False}                           # a site was added after a login: close the SSH window
+
+
+def page_user():
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def site_name_from(host):
+    """A valid site name from a hostname ("USTV-51x.local" -> "USTV-51x"), or ""."""
+    n = re.sub(r"[^A-Za-z0-9_-]", "-", str(host or "").split(".")[0]).strip("-_")[:32]
+    return n if SITE_NAME_RE.match(n) else ""
+
+
+def addr_kind(a):
+    """"lan" for private addresses, "wan" for public ones, None for anything else (names, junk)."""
+    try:
+        ip = ipaddress.ip_address(a)
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return None
+    return "lan" if ip.is_private else "wan"
+
+
+def merge_site(sites, name, user, addr, public=None):
+    """Add or complete one site entry in <sites> (in place). True if something changed."""
+    kind = addr_kind(addr)
+    if not kind or not re.match(r"^[A-Za-z0-9._-]{1,32}$", user or ""):
+        return False
+    pub = public if public and public != addr and addr_kind(public) == "wan" else None
+    x = next((x for x in sites["sites"] if addr in (x["lan"], x["wan"])), None)
+    if x is None and name:
+        x = next((x for x in sites["sites"] if x["name"].lower() == name.lower()), None)
+    if x is None:
+        if not name:
+            return False
+        sites["sites"].append({"name": name, "alias": "", "user": user, "lan": addr if kind == "lan" else "",
+                               "wan": addr if kind == "wan" else (pub or ""), "t": now_ms()})
+        sites.get("removed", {}).pop(name.lower(), None)
+        return True
+    changed = False
+    if not x[kind]:
+        x[kind], changed = addr, True
+    if pub and not x["wan"]:
+        x["wan"], changed = pub, True
+    if changed:
+        x["t"] = now_ms()
+    return changed
+
+
+def auto_add_sites(other, me_seen_as=None):
+    """After a successful login between this machine and another one: put the other machine (and this one, if
+    missing) in the sites list. other = (name, user, address, public ip or None). Never overwrites a filled-in
+    field, never adds a machine twice (matched by address, then name). Sync still sends the list to the others."""
+    mine = my_addresses()
+    with SITES_LOCK:
+        sites = load_sites()
+        changed = False
+        if other[2] not in mine and other[0].lower() != socket.gethostname().lower():
+            changed |= merge_site(sites, *other)
+        # This machine as the other one saw it: one of its own addresses, or (behind NAT) the public address
+        # its connections come from. A private address that isn't ours (VPN, double NAT) is no use to anyone.
+        if me_seen_as and (me_seen_as in mine or addr_kind(me_seen_as) == "wan"):
+            me = self_site(sites, mine)
+            name = me["name"] if me else site_name_from(socket.gethostname())
+            changed |= merge_site(sites, name, page_user(), me_seen_as, own_public(mine))
+        if not changed:
+            return False
+        try:
+            data = clean_sites({**sites, "version": now_ms()})
+        except ValueError as e:
+            log.warning("could not add site %s automatically: %s", other[0], e)
+            return False
+        save_sites(data)
+    AUTO["added"] = True
+    log.info("sites list: added/updated %s (%s) after a successful login", other[0], other[2])
+    return True
+
+
+def own_public(mine=None):
+    """The public address only if it sits on this machine itself (WAN port with the public IP), else None:
+    behind NAT the router's address is learned from how other sites see this one instead."""
+    ip = public_ip()
+    return ip if ip and ip in (my_addresses() if mine is None else mine) else None
+
+
+def announce_to(host):
+    """Called after Connect works: leave a note on the other machine so its page adds this one as a site, and
+    learn its name and how it sees this machine, to add it here."""
+    note = json.dumps({"name": site_name_from(socket.gethostname()), "user": page_user(),
+                       "public": own_public() or ""})[:-1]
+    cmd = ("set -- $SSH_CONNECTION; umask 077; mkdir -p ~/.config/transfer-ui/joins && "
+           f"printf '%s,\"from\":\"%s\",\"to\":\"%s\"}}\\n' {shlex.quote(note)} \"$1\" \"$3\" "
+           "> ~/.config/transfer-ui/joins/$(date +%s%N).json; echo \"TUIJOIN $(hostname) $1 $3\"; "
+           # its public key (made if it has none), so it can log in here too: sites send both ways
+           "k=~/.ssh/id_ed25519; mkdir -p ~/.ssh && chmod 700 ~/.ssh; [ -f \"$k.pub\" ] || "
+           "ssh-keygen -q -t ed25519 -N '' -f \"$k\" </dev/null >/dev/null 2>&1; "
+           "if [ -f \"$k.pub\" ]; then echo \"TUIKEY $(head -1 \"$k.pub\")\"; fi; true")
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, "-o", "ConnectTimeout=8", host, cmd], capture_output=True,
+                           text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return
+    m = re.search(r"^TUIJOIN (\S+) (\S+) (\S+)$", r.stdout, re.M)
+    if r.returncode != 0 or not m:
+        return
+    user, _, addr = host.rpartition("@")
+    auto_add_sites((site_name_from(m.group(1)), user or page_user(), addr), me_seen_as=m.group(2))
+    k = re.search(r"^TUIKEY (ssh-ed25519 [A-Za-z0-9+/]+={0,3}(?: [ -~]{0,100})?)$", r.stdout, re.M)
+    if k:
+        add_auth_key(k.group(1).strip(), f"{m.group(1)} ({addr})")
+
+
+def add_auth_key(line, who):
+    """Let a machine this one just connected to log in here too (its key into ~/.ssh/authorized_keys), so the
+    two can send to each other. Nothing changes if the key is already there."""
+    fp = key_fp(line)
+    if not fp:
+        return False
+    with LOCK:
+        lines = read_auth_keys()
+        if any(key_fp(ln) == fp for ln in lines):
+            return False
+        os.makedirs(os.path.dirname(AUTH_KEYS), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(AUTH_KEYS), 0o700)
+        if os.path.exists(AUTH_KEYS):
+            shutil.copy2(AUTH_KEYS, AUTH_KEYS + ".bak")
+        tmp = AUTH_KEYS + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(lines + [line]) + "\n")
+        os.replace(tmp, AUTH_KEYS)
+        KNOWN_KEYS["fps"] = (KNOWN_KEYS["fps"] or set()) | {fp}     # added by us: not a new site to look up
+    log.warning("SSH key of %s added to %s (it can now log in here and send to this machine)", who, AUTH_KEYS)
+    return True
+
+
+def take_joins():
+    """Notes left by machines that connected here (announce_to on their side)."""
+    try:
+        names = sorted(os.listdir(JOIN_DIR))[:20]
+    except OSError:
+        return
+    for fn in names:
+        path = os.path.join(JOIN_DIR, fn)
+        try:
+            with open(path) as f:
+                d = json.loads(f.read(4096))
+            if isinstance(d, dict):
+                auto_add_sites((site_name_from(d.get("name")), str(d.get("user", "")), str(d.get("from", "")),
+                                str(d.get("public", "")) or None), me_seen_as=str(d.get("to", "")) or None)
+        except (OSError, ValueError) as e:
+            log.info("ignored join note %s: %s", fn, e)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+PW_LOGIN_RE = re.compile(r"^(\d+)\.\d+ .*Accepted (?:password|keyboard-interactive/pam) for (\S+) from (\S+) port")
+
+
+def take_new_keys():
+    """A key added by plain ssh-copy-id (no page on the other side): add a site from the key's comment
+    (user@host) and the address of the password login that added it."""
+    fps = {}
+    for ln in read_auth_keys():
+        fp = key_fp(ln)
+        if fp:
+            fps[fp] = ln
+    if KNOWN_KEYS["fps"] is None:                 # page start: only keys added from now on count
+        KNOWN_KEYS["fps"] = set(fps)
+        return
+    new = [ln for fp, ln in fps.items() if fp not in KNOWN_KEYS["fps"]]
+    KNOWN_KEYS["fps"] = set(fps)
+    # A key that waited 15 s without a join note (from a page) becomes a site from its comment.
+    now, keep = time.time(), []
+    for t0, name, user, ip in KNOWN_KEYS["waiting"]:
+        if now - t0 < 15:
+            keep.append((t0, name, user, ip))
+        elif not any(ip in (x["lan"], x["wan"]) for x in load_sites()["sites"]):
+            auto_add_sites((name, user, ip))
+    KNOWN_KEYS["waiting"] = keep
+    if not new:
+        return
+    try:
+        r = subprocess.run(["journalctl", "-u", "ssh", "--since", "-10min", "--no-pager", "-o", "short-unix",
+                            "-g", "Accepted (password|keyboard-interactive)"], capture_output=True, text=True,
+                           timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    me = page_user()
+    logins = [m for m in map(PW_LOGIN_RE.match, r.stdout.splitlines()) if m and m.group(2) == me]
+    if not logins:
+        return
+    ip = logins[-1].group(3)
+    for ln in new:
+        m = AK_RE.search(ln.strip())
+        user, _, host = (m.group(3) or "").strip().partition("@") if m else ("", "", "")
+        if site_name_from(host):
+            KNOWN_KEYS["waiting"].append((time.time(), site_name_from(host), user, ip))
+
+
+def free_port():
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        return so.getsockname()[1]
+
+
+def tunnel_to(name):
+    """Local port of an ssh tunnel to site <name>'s page (127.0.0.1:8080 there), started if needed."""
+    x, sites = find_site(name)
+    host = site_ssh(x, sites)
+    with TUNNEL_LOCK:
+        t = TUNNELS.get(name)
+        if t and t["proc"].poll() is None and t["host"] == host:
+            return t["port"]
+        if t:
+            stop_tool(t["proc"]) if t["proc"].poll() is None else None
+        port = free_port()
+        proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                                 "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                                 "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=8",
+                                 "-L", f"127.0.0.1:{port}:127.0.0.1:{getattr(CFG, 'port', 8080)}",
+                                 *site_ssh_args(x, sites)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        TUNNELS[name] = {"proc": proc, "port": port, "host": host}
+    end = time.time() + 10
+    while time.time() < end:
+        if proc.poll() is not None:
+            raise ValueError(f"cannot reach {name}: " + (proc.stderr.read().decode(errors="replace").strip()
+                                                         or "ssh failed")[-200:])
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return port
+        except OSError:
+            time.sleep(0.2)
+    raise ValueError(f"timed out connecting to {name}")
+
+
+def site_token(name, fresh=False):
+    if fresh or name not in PEER_TOKENS:
+        x, sites = find_site(name)
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *site_ssh_args(x, sites),
+                            "cat ~/.config/transfer-ui/peer_token"], capture_output=True, text=True, timeout=20)
+        tok = r.stdout.strip()
+        if r.returncode != 0 or len(tok) < 32:
+            raise ValueError(f"{name}'s page has no peer token yet (update and restart its page)")
+        PEER_TOKENS[name] = tok
+    return PEER_TOKENS[name]
+
+
+def relay(handler, name, rest, body=None):
+    """Pass one request to site <name>'s page through the tunnel and send its answer back."""
+    for attempt in (1, 2):
+        port = tunnel_to(name)
+        hdr = {"X-Peer-Token": site_token(name, fresh=attempt == 2), "Host": "127.0.0.1"}
+        for k in ("Content-Type", "X-Requested-With"):
+            if handler.headers.get(k):
+                hdr[k] = handler.headers[k]
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+            c.request(handler.command, "/" + rest, body=body, headers=hdr)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+        except OSError as e:
+            with TUNNEL_LOCK:
+                t = TUNNELS.pop(name, None)
+            if t and t["proc"].poll() is None:
+                stop_tool(t["proc"])
+            if attempt == 2:
+                raise ValueError(f"lost the connection to {name}: {e}")
+            continue
+        if r.status == 401 and attempt == 1:        # token changed there: read it again
+            continue
+        handler.send_response(r.status)
+        handler.send_header("Content-Type", r.getheader("Content-Type", "application/octet-stream"))
+        handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(data)
+        return
 
 
 # ------------------------------------------------------------------ page password
@@ -1266,6 +2086,9 @@ def build_cmd(src, tmp):
     """Command line that copies one local file to <tmp> on the receiver."""
     if CFG.tool == "rclone":
         opts = [f"host={rclone_quote(CFG.ssh_host)}"]
+        sites = load_sites()
+        if CFG.ssh_host in site_hosts(sites):           # rclone's own sftp does not read ~/.ssh/config
+            opts.append(f"port={sites['base_port']}")
         if CFG.ssh_user:
             opts.append(f"user={rclone_quote(CFG.ssh_user)}")
         if CFG.rclone_key:
@@ -1278,7 +2101,10 @@ def build_cmd(src, tmp):
     # -n -j: connect to the receiver address exactly as typed, never to a hostname it reports.
     # -F: skip bbcp's own free-space check. It always fails on network shares (CIFS/SMB report
     # zero inodes and bbcp then demands f_favail > 0); transfer() checks free space with df instead.
-    cmd = ["bbcp", "-f", "-F", "-n", "-j", "-s", str(CFG.streams), "-w", CFG.window, "-P", "2"]
+    # -Z: data port base+1 on the receiver (5031 by default), the one the WAN firewall lets in.
+    data_port = load_sites()["base_port"] + 1
+    cmd = ["bbcp", "-f", "-F", "-n", "-j", "-Z", f"{data_port}:{data_port}",
+           "-s", str(CFG.streams), "-w", CFG.window, "-P", "2"]
     if CFG.checksum:
         cmd += ["-E", "md5="]
     return cmd + shlex.split(CFG.bbcp_extra) + [src, f"{CFG.host}:{tmp}"]
@@ -1433,7 +2259,19 @@ def api_status():
                 "sent_dir": CFG.sent_dir,
                 "speed": speed, "done_bytes": done_bytes, "total_bytes": total_bytes,
                 "health": HEALTH, "started": STARTED, "dest": CFG.dest, "host": CFG.host, "folder": CFG.remote_root,
-                "items": items}
+                "dest_label": dest_label(), "items": items}
+
+
+def page_title():
+    """Browser tab title: this machine's site alias, else its site name, else its hostname."""
+    me = self_site(load_sites())
+    return (me["alias"] or me["name"]) if me else socket.gethostname()
+
+
+def dest_label():
+    """The receiver's site alias (or site name), if the receiver is one of the sites."""
+    x = next((x for x in load_sites()["sites"] if CFG.ssh_host and CFG.ssh_host in (x["lan"], x["wan"])), None)
+    return (x["alias"] or x["name"]) if x else ""
 
 
 def api_restart(body):
@@ -1561,7 +2399,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _local_ip(self):
+        """This machine's address the browser connected to (127.0.0.1 when another site relays the page)."""
+        ip = self.connection.getsockname()[0]
+        return ip[7:] if ip.startswith("::ffff:") else ip
+
     def _authed(self):
+        tok = self.headers.get("X-Peer-Token", "")
+        if tok and self.client_address[0] in ("127.0.0.1", "::1"):
+            return hmac.compare_digest(tok, CFG.peer_token)       # another site relaying this page
         if not CFG.password:
             return True
         h = self.headers.get("Authorization", "")
@@ -1579,14 +2425,45 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _site(self, raw=None):
+        """/site/<name>/... : another site's page, relayed over ssh. True if this request was one."""
+        m = SITE_PATH_RE.match(self.path)
+        if not m:
+            return False
+        if m.group(2) is None:                      # /site/NAME -> /site/NAME/ (the page uses relative paths)
+            self.send_response(302)
+            self.send_header("Location", f"/site/{m.group(1)}/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        try:
+            relay(self, m.group(1), m.group(2)[1:], raw)
+        except ValueError as e:
+            if self.command == "GET" and m.group(2) == "/":
+                msg = (f"<!DOCTYPE html><meta charset=utf-8><body style='background:#14161a;color:#e8eaed;"
+                       f"font:15px system-ui;padding:40px'><h2>Cannot open {html_escape(site_label(m.group(1)))}</h2>"
+                       f"<p>{html_escape(str(e))}</p><p><a style='color:#5b8cff' href='/'>Back to this machine</a>")
+                self._send(502, msg.encode(), "text/html; charset=utf-8")
+            else:
+                self._send(502, {"error": str(e)})
+        return True
+
     def do_GET(self):  # noqa: N802
         if not self._authed():
             return self._deny()
+        if self._site():
+            return None
         u = urlparse(self.path)
         q = parse_qs(u.query)
         try:
+            if u.path == "/api/sites":
+                return self._send(200, api_sites())
+            if u.path == "/api/net":
+                return self._send(200, api_net(self._local_ip()))
             if u.path == "/":
-                return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+                return self._send(200, PAGE.replace("<title>Send files</title>",
+                                                    f"<title>{html_escape(page_title())}</title>", 1).encode(),
+                                  "text/html; charset=utf-8")
             if u.path == "/api/roots":
                 return self._send(200, {"roots": get_roots()})
             if u.path == "/api/browse":
@@ -1624,8 +2501,17 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
             if n > 20_000_000:
                 return self._send(413, {"error": "too large"})
-            body = json.loads(self.rfile.read(n) or b"{}")
+            raw = self.rfile.read(n)
+            if self._site(raw):
+                return None
+            body = json.loads(raw or b"{}")
             path = urlparse(self.path).path
+            if path == "/api/sites_save":
+                return self._send(200, api_sites_save(body))
+            if path == "/api/sites_sync":
+                return self._send(200, api_sites_sync(body))
+            if path == "/api/net":
+                return self._send(200, api_net_set(body, self._local_ip()))
             if path == "/api/preview":
                 files, trunc = expand(body.get("paths", []), limit=200000)
                 return self._send(200, {"files": len(files), "bytes": sum(f["size"] for f in files),
@@ -1681,7 +2567,7 @@ h1{font-size:18px;margin:0 8px 0 0}
 .chip.ok{color:var(--ok)}.chip.bad{color:var(--bad)}
 nav{margin-left:auto;display:flex;gap:6px}
 button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:7px 14px;border-radius:8px;cursor:pointer}
-button:hover{border-color:var(--acc)}button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button:hover{border-color:var(--acc)}button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}button.danger{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}button.danger:hover{filter:brightness(1.1)}
 button.tab.on{background:var(--acc);color:#fff;border-color:var(--acc)}button:disabled{opacity:.5;cursor:default}
 main{max-width:1000px;margin:0 auto;padding:14px 16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px}
@@ -1711,6 +2597,9 @@ input[type=checkbox]{width:18px;height:18px}
 .it{padding:12px;border-bottom:1px solid var(--line)}.it:last-child{border-bottom:0}
 .it .top{display:flex;gap:10px;align-items:center}.it .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.sitesel{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:4px 10px;font-size:13px}
+.via{background:#2a2410;border-bottom:1px solid var(--warn);color:var(--warn);padding:8px 16px;font-size:14px;text-align:center}
+.via a{color:var(--fg);margin-left:10px}
 .st.exists{color:var(--warn)}.st.skipped{color:var(--mut)}
 .conflicts{border:1px solid var(--warn);border-radius:10px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .conflicts b{flex:1 1 100%;color:var(--warn);font-weight:500}
@@ -1736,9 +2625,11 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 </style></head><body>
 <header>
  <h1>Send files</h1>
+ <select id="siteSelTop" class="sitesel" title="Operate another site's page from here" hidden></select>
  <span id="nycTop" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
  <nav><button id="tabChoose" class="tab on">Choose files</button><button id="tabXfer" class="tab">Transfers <span id="badge"></span></button><button id="tabTests" class="tab">Setup</button></nav>
 </header>
+<div id="viaBanner" class="via" hidden></div>
 <main>
  <div id="left">
  <section id="choose">
@@ -1778,6 +2669,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <div id="right">
  <div id="xtop">
   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px">
+   <select id="siteSel" class="sitesel" title="Operate another site's page from here" hidden></select>
    <span id="nyc" class="chip" style="cursor:pointer" title="Change destination">Receiver: checking…</span>
    <button id="setupBtn" class="small" title="Speed tests and service restart">Setup</button>
   </div>
@@ -1795,6 +2687,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  </div>
  <div id="dshares" style="margin:8px 0 4px"></div>
  <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
+ <div id="dsites" style="margin:8px 0 0"></div>
  <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
 </div>
  </div>
@@ -1804,7 +2697,6 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    <div class="tools sum" style="flex-wrap:wrap;margin:8px 0 0;padding:0">
     <label>Streams per file <input id="streams" type="number" min="1" max="64"></label>
     <label>Files at once <input id="jobs" type="number" min="1" max="8"></label>
-    <small style="color:var(--mut)">Saved, and used from the next file on.</small>
    </div>
    <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
    <b>Speed tests</b>
@@ -1819,12 +2711,42 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div id="tout"></div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
-    <span class="nm" style="white-space:normal"><b>SSH password logins</b> <span id="sshState" style="font-size:13px;color:var(--mut)">checking…</span><br>
-     <small id="sshNote" style="color:var(--mut)">Normally off: only machines with an SSH key can log in. Turn them on for 5 minutes when a new machine needs to copy its key here; they switch off again by themselves. Logging in at the keyboard is not affected.</small></span>
+    <span class="nm" style="white-space:normal"><b>SSH password logins</b> <span id="sshState" style="font-size:13px;color:var(--mut)">checking…</span></span>
     <button id="sshBtn" hidden></button>
    </div>
    <div style="margin-top:10px"><small style="color:var(--mut)">Machines allowed to log in here with an SSH key (and so to send files to this machine):</small>
     <div id="akList" style="margin-top:6px"></div></div>
+   <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <b>Sites</b> <small style="color:var(--mut)">All machines that send to each other. The same list on every site: edit it here, then Sync.</small>
+    <div id="sitesList" style="margin-top:6px"></div>
+    <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
+     <input id="stName" type="text" placeholder="name (hostname)" style="flex:1 1 120px">
+     <input id="stAlias" type="text" placeholder="alias, e.g. Chicago edit bay" maxlength="40" style="flex:1 1 150px">
+     <input id="stUser" type="text" placeholder="user (ustv)" style="flex:0 1 90px">
+     <input id="stLan" type="text" placeholder="LAN address" style="flex:1 1 130px">
+     <input id="stWan" type="text" placeholder="WAN (public) address" style="flex:1 1 150px">
+     <button id="stAdd">Add site</button><button id="stCancel" hidden>Cancel</button>
+    </div>
+    <div class="tools" style="margin:8px 0 0;flex-wrap:wrap;align-items:center">
+     <small id="stPorts" style="color:var(--mut)"></small>
+     <span style="flex:1"></span><button id="stSync" class="pri" title="Fetch every site's list, keep the newest, and send it to all of them">Sync with all sites</button>
+    </div>
+    <div id="stNote" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+   </div>
+   <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
+    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
+    <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
+     <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
+     <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
+     <select id="nmIface" style="flex:1 1 220px"></select>
+     <button id="nmApply" class="pri">Apply</button>
+    </div>
+    <div id="nmPend" class="conflicts" style="margin-top:8px" hidden>
+     <b id="nmLeft"></b><button id="nmKeep" class="pri">Keep</button><button id="nmBack">Go back now</button>
+    </div>
+    <div id="nmNote" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+   </div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Page password</b><br>
      <small style="color:var(--mut)">The password for this page (any user name works). Saved in /etc/transfer-ui.env.</small></span>
@@ -1840,7 +2762,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Transfer page service</b> <span id="started" style="color:var(--mut);font-size:13px"></span><br>
      <small style="color:var(--mut)">Restart it after updating transfer_ui.py. Takes a few seconds; files that were sending start over.</small></span>
-    <button id="restart">Restart service</button>
+    <button id="restart" class="danger">Restart service</button>
    </div>
   </div>
  </section>
@@ -1866,7 +2788,9 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 <div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);
-async function api(p,body){const o=body!==undefined?{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify(body)}:{};const r=await fetch(p,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
+// "/" here, or "/site/NAME/" when another site's page relays this one: all requests go to the page being shown.
+const BASE=(location.pathname.match(/^\/site\/[A-Za-z0-9][A-Za-z0-9_-]*\//)||['/'])[0];
+async function api(p,body){const o=body!==undefined?{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify(body)}:{};const r=await fetch(BASE+p.replace(/^\//,''),o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
 function el(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==false&&v!=null)e.setAttribute(k,v===true?'':v)}for(const kid of kids.flat()){if(kid==null)continue;e.append(kid.nodeType?kid:document.createTextNode(kid))}return e}
 function put(node,...kids){node.replaceChildren(...kids.flat().filter(k=>k!=null&&k!==false&&k!==''))}
 function fb(n){const u=['B','KB','MB','GB','TB','PB'];let i=0;while(n>=1000&&i<5){n/=1000;i++}return(i?n.toFixed(n>=100?0:1):Math.round(n))+' '+u[i]}
@@ -1883,7 +2807,7 @@ function showTab(n){
  if(WIDE.matches){if(n==='tests')testsOpen=!testsOpen;$('#choose').hidden=false;$('#xfer').hidden=false;$('#tests').hidden=!testsOpen;
   $('#xtop').hidden=false;$('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
  testsOpen=false;$('#xtop').hidden=n!=='xfer';$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
-$('#tabTests').onclick=()=>{loadSsh();loadKeys();if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
+$('#tabTests').onclick=()=>{loadSsh();loadKeys();loadSites();loadNet();if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
  try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
@@ -1891,21 +2815,26 @@ for(const k of['link','net','read','write'])$('#t'+k[0].toUpperCase()+k.slice(1)
 $('#tAll').onclick=async()=>{const b=$('#tAll');b.disabled=true;$('#tout').innerHTML='';for(const k of['link','net','read','write'])await runTest(k,true);b.disabled=false};
 $('#tabChoose').onclick=()=>showTab('choose');$('#setupBtn').onclick=()=>$('#tabTests').click();
 let startedAt=null;
-let sshTick=null;
-async function loadSsh(){const st=$('#sshState'),b=$('#sshBtn');clearInterval(sshTick);
+let sshTick=null,sshPoll=null;
+async function loadSsh(){const st=$('#sshState'),b=$('#sshBtn');clearInterval(sshTick);clearTimeout(sshPoll);
  try{const j=await api('/api/ssh');if(j.error){st.textContent='· '+j.error;st.style.color='var(--mut)';b.hidden=true;return}
   const keys=' · '+j.keys+' key'+(j.keys===1?'':'s')+' can log in as '+j.user;b.hidden=false;
   if(j.passwords&&j.expires){const end=Date.now()+(j.expires-j.now)*1000;st.style.color='var(--warn)';
    const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
-    st.textContent='· allowed for '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' more'+keys;
+    st.textContent='· allowed for '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' more, or until a new key arrives'+(j.wan_open?' · SSH open to anyone on the WAN port':'')+keys;
     if(left<=0){clearInterval(sshTick);setTimeout(loadSsh,3000)}};
-   tick();sshTick=setInterval(tick,1000);b.textContent='Turn off now';b.className=''}
+   tick();sshTick=setInterval(tick,1000);sshPoll=setTimeout(()=>{if(!$('#tests').hidden)loadSsh()},3000);b.textContent='Turn off now';b.className=''}
+  else if(j.wan_open&&j.expires){const end=Date.now()+(j.expires-j.now)*1000;st.style.color='var(--warn)';
+   const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
+    st.textContent='· off: new key received. The WAN SSH port (keys only) closes once the new machine is in Sites, at most '+left+' s'+keys;
+    if(left<=0){clearInterval(sshTick);setTimeout(loadSsh,3000)}};
+   tick();sshTick=setInterval(tick,1000);sshPoll=setTimeout(()=>{if(!$('#tests').hidden)loadSsh()},3000);b.textContent='Close now';b.className=''}
   else if(j.passwords){st.style.color='var(--warn)';st.textContent='· allowed (always on: not limited by this page)'+keys;b.textContent='Turn off';b.className='pri'}
-  else{st.style.color='var(--ok)';st.textContent='· off (keys only)'+keys;b.textContent='Turn on for 5 minutes';b.className=''}
-  b.onclick=async()=>{const off=j.passwords;
+  else{st.style.color='var(--ok)';st.textContent='· off (keys only)'+keys;b.textContent='Turn on for '+(j.window>=120?Math.round(j.window/60)+' minutes':j.window?Math.round(j.window/60)+' minute':'a moment');b.className=''}
+  b.onclick=async()=>{const off=j.passwords||!!(j.wan_open&&j.expires);
    if(off&&!j.keys){toast('Add an SSH key for '+j.user+' first (ssh-copy-id from the other machine), or nobody could log in over SSH');return}
-   if(!off&&!confirm('Allow SSH password logins on this machine for 5 minutes?\n\nUse it to add a new machine\'s key (ssh-copy-id, or Connect on that machine\'s page). After 5 minutes only machines with a key can log in again; sessions already open stay.'))return;
-   b.disabled=true;try{await api('/api/ssh',{passwords:!off});toast(off?'SSH password logins are off':'SSH password logins allowed for 5 minutes')}catch(e){toast(e.message)}b.disabled=false;loadSsh()}}
+   if(!off&&!confirm('Allow SSH password logins on this machine for 1 minute?\n\nUse it to add a new machine\'s key (ssh-copy-id, or Connect on that machine\'s page). They turn off again as soon as the new key is added, or after the minute; sessions already open stay.'+(j.wan?'\n\nWAN mode: for that time the WAN port lets ANYONE on the internet reach SSH (port 5030). Have the new machine ready to connect first.':'')))return;
+   b.disabled=true;try{await api('/api/ssh',{passwords:!off});toast(off?'SSH password logins are off':'SSH password logins allowed for 1 minute')}catch(e){toast(e.message)}b.disabled=false;loadSsh()}}
  catch(e){st.textContent='· '+e.message;b.hidden=true}}
 async function loadKeys(){const L=$('#akList');
  try{const j=await api('/api/authkeys');
@@ -1917,6 +2846,79 @@ async function loadKeys(){const L=$('#akList');
    el('button',{onclick:async()=>{if(!confirm('Remove the key "'+(k.label||k.fp)+'"?\n\nThat machine can no longer log in here over SSH, so it can\'t send files to this machine until its key is added again. A copy of the old list is kept in '+j.file+'.bak.'))return;
     try{await api('/api/authkeys_remove',{fp:k.fp});toast('Key removed')}catch(e){toast(e.message)}loadKeys()}},'Remove'))))}
  catch(e){L.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}}
+// ---- sites: switcher (from the machine you opened, so the list is the same on every relayed page), editor
+let sitesData=null;
+const label=x=>x.alias||x.name;
+async function loadSwitcher(){try{const r=await fetch('/api/sites');if(!r.ok)return;const j=await r.json();
+ const byName=n=>j.sites.find(x=>x.name===n),me=byName(j.self),meLabel=me?label(me):j.hostname;
+ const here=BASE==='/'?(j.self||j.hostname):decodeURIComponent(BASE.split('/')[2]),hx=byName(here),hereLabel=hx?label(hx):here;
+ document.title=hereLabel;$('h1').textContent=hx&&hx.alias?'Send files · '+hx.alias:'Send files';
+ const others=j.sites.filter(x=>!x.self);if(!j.sites.length||!others.length&&BASE==='/')return;
+ for(const sel of[$('#siteSel'),$('#siteSelTop')]){sel.replaceChildren(...j.sites.map(x=>{const o=el('option',{value:x.self?'/':'/site/'+x.name+'/'},'Site: '+label(x)+(x.self?' (this machine)':''));if(x.name===here)o.selected=true;return o}));
+  if(!hx)sel.prepend(el('option',{value:BASE,selected:true},'Site: '+here));
+  sel.hidden=false;sel.onchange=()=>{location.href=sel.value}}
+ if(BASE!=='/'){const b=$('#viaBanner');b.hidden=false;put(b,'You are operating ',el('b',{},hereLabel),' through '+meLabel+'. ',el('a',{href:'/'},'Back to '+meLabel))}}catch(e){}}
+async function loadSites(){try{sitesData=await api('/api/sites');renderSites();const y=sitesData.sync;
+ if(y){const bad=Object.entries(y.report).filter(([k,v])=>v!=='ok');$('#stNote').textContent=(bad.length?bad.map(([k,v])=>k+': '+v).join(' · '):'In sync with '+(Object.keys(y.report).join(', ')||'no other sites'))+' (checked '+new Date(y.t*1000).toLocaleTimeString()+'; syncs by itself every 2 minutes and after each change)'}}
+ catch(e){$('#stNote').textContent=e.message}}
+function renderSites(){const j=sitesData,L=$('#sitesList');
+ $('#stPorts').textContent='Ports '+j.base_port+'–'+(j.base_port+2)+' (SSH, bbcp, iperf3) between sites; port 22 is not used · this machine is in '+(j.mode==='wan'?'WAN':'LAN')+' mode';
+ L.replaceChildren(...(j.sites.length?j.sites.map(x=>el('div',{class:'row',style:'padding:6px 0'},
+  el('span',{class:'nm',style:'white-space:normal'},el('b',{},label(x)),x.alias?el('span',{style:'color:var(--mut)'},' ('+x.name+')'):null,x.self?el('span',{style:'color:var(--ok)'},' · this machine'):null,el('br'),
+   el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.self?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:'')))),
+  el('button',{title:'Change alias, user or addresses (the name '+x.name+' stays)',onclick:()=>editSite(x)},'Edit'),
+  el('button',{onclick:()=>{if(confirm('Remove '+label(x)+' from the sites list? (Sync to tell the other sites.)'))saveSites(j.sites.filter(y=>y.name!==x.name))}},'Remove'))):
+  [el('div',{class:'empty',style:'padding:8px 0'},'No sites yet. Add this machine and the others below, then Sync.')]))}
+async function saveSites(list,base){try{sitesData=await api('/api/sites_save',{base_port:base||sitesData.base_port,sites:list.map(({name,alias,user,lan,wan})=>({name,alias:alias||'',user,lan,wan}))});renderSites();loadSwitcher();loadDestSites();$('#stNote').textContent='Saved. Sending it to the other sites in a few seconds…';setTimeout(loadSites,9000);return true}catch(e){$('#stNote').textContent=e.message;return false}}
+let stEditing=null;
+const stFields=['stName','stAlias','stUser','stLan','stWan'];
+function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;
+ $('#stAdd').textContent='Save site';$('#stAdd').className='pri';$('#stCancel').hidden=false;$('#stAlias').focus();$('#stNote').textContent='Editing '+label(x)+'. The name stays '+x.name+' (it is the site\'s ID).'}
+function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
+$('#stCancel').onclick=()=>{stReset();$('#stNote').textContent=''};
+$('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim()};
+ if(!x.name){$('#stName').focus();return}
+ if(!stEditing&&sitesData.sites.some(y=>y.name.toLowerCase()===x.name.toLowerCase())){$('#stNote').textContent='There is already a site called '+x.name+': use its Edit button.';return}
+ const list=stEditing?sitesData.sites.map(y=>y.name===stEditing?{...y,...x,name:y.name}:y):[...sitesData.sites,x];
+ if(await saveSites(list))stReset()};
+$('#stSync').onclick=async()=>{const b=$('#stSync'),n=$('#stNote');b.disabled=true;n.textContent='Syncing…';
+ try{const j=await api('/api/sites_sync',{});sitesData=j;renderSites();loadSwitcher();
+  n.textContent=Object.entries(j.report).map(([k,v])=>k+': '+v).join(' · ')||'No other sites in the list.'}catch(e){n.textContent=e.message}b.disabled=false};
+async function loadDestSites(){try{const j=await api('/api/sites');const others=j.sites.filter(x=>!x.self);
+ put($('#dsites'),others.length?el('span',{style:'font-size:13px;color:var(--mut);margin-right:6px'},'Sites:'):null,
+  ...others.map(x=>el('button',{style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:'Send to '+label(x)+' ('+x.name+', '+x.reach+(x.ssh_port!==22?', port '+x.ssh_port:'')+')',
+   onclick:()=>{$('#dhost').value=x.reach;findShares();$('#dnote').textContent='Pick a folder on '+label(x)+' (or type one), then Connect.'}},'🏢 '+label(x))))}catch(e){}}
+// ---- LAN / WAN mode
+let nmTick=null,nmTouched=false;
+function peerText(j,ips){return ips.map(ip=>(j.peer_names[ip]?j.peer_names[ip]+' (':'')+ip+(j.peer_names[ip]?')':'')).join(', ')}
+async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');clearInterval(nmTick);
+ try{const j=await api('/api/net');$('#nmPorts').textContent=j.base+' to '+(j.base+2);
+  if(j.error){st.textContent='· '+j.error;st.style.color='var(--mut)';$('#nmCtl').hidden=true;P.hidden=true;n.textContent='';return}
+  $('#nmCtl').hidden=false;const cur=j.pending||j.kept,sel=$('#nmIface');
+  if(!nmTouched){const guess=(j.ifaces.find(i=>j.self_wan&&i.addrs.includes(j.self_wan))||{}).name;
+   sel.replaceChildren(...j.ifaces.map(i=>el('option',{value:i.name},i.name+' · '+(i.addrs.join(', ')||'no address')+(i.up?'':' · down')+(i.name===j.via_iface?' · this page is open through it':''))));
+   sel.value=cur.iface||guess||(j.ifaces.find(i=>i.name!==j.via_iface)||{}).name||'';
+   for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===cur.mode}
+  const who=j.peers_wanted.length?peerText(j,j.peers_wanted):'';
+  if(cur.mode==='wan'){st.style.color='var(--ok)';st.textContent='· WAN on '+cur.iface+': only '+(cur.peers.length?peerText(j,cur.peers):'nobody')+' can connect there'+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
+  else{st.style.color='var(--mut)';st.textContent='· LAN'+(j.live?'':' · port '+j.base+' is not set up yet (restart the page after installing the helper)')}
+  put(n,cur.mode==='lan'?(who?'WAN mode would let in: '+who+'.':'No other site has a WAN address yet, so WAN mode would let nobody in.'):null,
+   j.not_ip.length?el('div',{style:'color:var(--warn)'},'Not IP addresses, so the firewall cannot let them in: '+j.not_ip.join(', ')+'. Use the public IP under Sites.'):null,
+   !j.self?el('div',{style:'color:var(--warn)'},'This machine is not in the Sites list (by address or name), so its own WAN address may be counted as a peer.'):null);
+  if(j.pending){const end=Date.now()+(j.until-j.now)*1000,to=j.kept.mode.toUpperCase();P.hidden=false;
+   const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
+    $('#nmLeft').textContent='Trying '+(j.pending.mode==='wan'?'WAN on '+j.pending.iface:'LAN')+'. If this page and the transfers still work, press Keep. Otherwise it goes back to '+to+' in '+left+' s.';
+    if(left<=0){clearInterval(nmTick);setTimeout(loadNet,2500)}};tick();nmTick=setInterval(tick,1000)}
+  else P.hidden=true}
+ catch(e){st.textContent='· '+e.message}}
+for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{nmTouched=true};
+$('#nmIface').onchange=()=>{nmTouched=true};
+$('#nmApply').onclick=async()=>{const r=document.querySelector('input[name=nmMode]:checked');if(!r)return;
+ const mode=r.value,iface=$('#nmIface').value,b=$('#nmApply');
+ if(mode==='wan'&&!confirm('Switch to WAN mode on '+iface+'?\n\nOn that port only the other sites can connect, on TCP '+$('#nmPorts').textContent+'. This page, Cockpit and everything else there will be blocked. Other ports (LAN) are not affected.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;
+ b.disabled=true;try{await api('/api/net',{action:'apply',mode,iface});nmTouched=false;toast(mode==='wan'?'WAN mode on: press Keep within a minute':'LAN mode: press Keep within a minute')}catch(e){toast(e.message)}b.disabled=false;loadNet()};
+$('#nmKeep').onclick=async()=>{try{await api('/api/net',{action:'keep'});toast('Kept')}catch(e){toast(e.message)}loadNet()};
+$('#nmBack').onclick=async()=>{try{await api('/api/net',{action:'revert'});toast('Gone back')}catch(e){toast(e.message)}nmTouched=false;loadNet()};
 $('#pwBtn').onclick=()=>{const f=$('#pwForm');f.hidden=!f.hidden;if(!f.hidden)$('#pwCur').focus()};
 $('#pwSave').onclick=async()=>{const n=$('#pwNote'),a=$('#pwNew').value;n.style.color='var(--bad)';
  if(a.length<8){n.textContent='The new password needs at least 8 characters.';return}
@@ -2012,7 +3014,7 @@ $('#send').onclick=async()=>{const b=$('#send');b.disabled=true;try{const j=awai
 let paused=false,lastStatus=null;
 async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
-$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden){loadMe();if($('#dhost').value.trim())findShares()}};
+$('#nyc').onclick=()=>{const b=$('#destbox');b.hidden=!b.hidden;if(!b.hidden){loadMe();loadDestSites();if($('#dhost').value.trim())findShares()}};
 $('#nycTop').onclick=()=>{showTab('xfer');if($('#destbox').hidden)$('#nyc').click()};
 function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();return}
  const cur=$('#dfolder').value.trim().replace(/\/+$/,''),st='font-size:13px;padding:4px 10px;margin:0 6px 6px 0';
@@ -2053,7 +3055,7 @@ async function loadMe(){try{const j=await api('/api/whoami');
   j.public?' (other sites send here via '+(j.user||'user')+'@'+j.public+', with TCP 22 and 5031 forwarded on the router)':'')}catch(e){}}
 function render(s){paused=s.paused;const h=s.health;
  if(!destShown){$('#dhost').value=s.host||'';$('#dfolder').value=s.folder||'/srv/incoming';destShown=true;if(!s.host){$('#destbox').hidden=false;loadMe()}else if(!$('#destbox').hidden)findShares()}
- for(const n of[$('#nyc'),$('#nycTop')]){if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent='Receiver: '+s.dest+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.textContent=s.dest?'Receiver: '+s.dest+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}}
+ for(const n of[$('#nyc'),$('#nycTop')]){if(h.ok===null){n.textContent='Receiver: checking…';n.className='chip'}else if(h.ok){n.textContent='Receiver: '+(s.dest_label?s.dest_label+' · '+s.folder:s.dest)+' · connected'+(h.free!=null?' · '+fb(h.free)+' free':'');n.className='chip ok'}else{n.title=s.dest?'Change destination ('+s.dest+')':'Change destination';n.textContent=s.dest?'Receiver: '+(s.dest_label||s.dest)+' · unreachable (click to change)':'Receiver: not set (click to set)';n.className='chip bad'}}
  const c=s.counts;const active=(c.sending||0)+(c.verifying||0),q=c.queued||0,fl=c.failed||0;
  const sp=$('#speed');if(active){sp.hidden=false;sp.textContent=fr(s.speed)}else sp.hidden=true;
  $('#badge').textContent=(active+q+fl)?'('+(active+q)+(fl?' · '+fl+' failed':'')+')':'';
@@ -2119,7 +3121,7 @@ $('#sentDir').oninput=()=>{$('#sentDir').style.borderColor=sentOk($('#sentDir').
 $('#sentDir').onchange=async()=>{if(!sentOk($('#sentDir').value))return;try{await api('/api/settings',{sent_dir:$('#sentDir').value})}catch(e){toast(e.message)}};
 for(const id of['streams','jobs'])$('#'+id).onchange=async()=>{try{await api('/api/settings',{streams:+$('#streams').value,jobs:+$('#jobs').value});poll()}catch(e){toast(e.message)}};
 setInterval(poll,1500);
-showTab('choose');loadRoots();
+showTab('choose');loadRoots();loadSwitcher();
 </script></body></html>
 """
 
@@ -2194,6 +3196,7 @@ def main():
         pass
     CFG.retries, CFG.checksum, CFG.bbcp_extra = args.retries, args.checksum, args.bbcp_extra
     CFG.password, CFG.state, CFG.paused = args.password, args.state, False
+    CFG.port, CFG.peer_token = args.port, peer_token()
     CFG.tool, CFG.rclone_extra = args.tool, args.rclone_extra
     CFG.pct_re = RCLONE_PCT_RE if args.tool == "rclone" else PCT_RE
     CFG.ssh_user, _, CFG.ssh_host = CFG.host.rpartition("@")
@@ -2222,6 +3225,8 @@ def main():
     threading.Thread(target=scheduler, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
     threading.Thread(target=ssh_window_check, daemon=True).start()
+    threading.Thread(target=net_watch, daemon=True).start()
+    threading.Thread(target=sync_loop, daemon=True).start()
 
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
