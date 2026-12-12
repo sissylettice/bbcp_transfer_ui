@@ -97,6 +97,12 @@ It is safe to run again.
   both* (saves the new copy as `name (2).ext`), and a banner offers the same for all of them at once.
 - **File dates:** received files keep the source's modified date. On SMB shares they also keep its creation date;
   on the receiver's own Linux disks the creation date is the arrival time (Linux can't change it).
+- **Updates:** *Setup* > *Updates* > *Check for updates* compares this machine's page and root helper with the
+  latest commit on GitHub (`main` of this repo; no git needed on the machine) and lists what's new. *Update and
+  restart* downloads the page, checks it against GitHub's record of the file, makes sure it starts, keeps the old
+  one as `transfer_ui.py.prev` (*Roll back*), and restarts. The root helper needs sudo, so the page only gets its
+  update ready in `~/transfer-netmount.new` and shows the one-line `sudo install` command. Update each site from its
+  own page (the site switcher works for this).
 - **Speeds and settings:** the page's *Setup* panel measures link speed, iperf3, source-drive read and receiver write,
   sets streams per file and files at once (saved), and restarts the page's service after an update.
 - **Changing the receiver:** click the Receiver status on the page. It tests the connection and folder first, and lists

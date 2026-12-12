@@ -78,6 +78,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import ipaddress
+import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 
@@ -2274,6 +2275,160 @@ def dest_label():
     return (x["alias"] or x["name"]) if x else ""
 
 
+# ------------------------------------------------------ updates from GitHub
+UPDATE_REPO = "sissylettice/bbcp_transfer_ui"      # public repo; files compared by git blob id (no git needed)
+PAGE_FILE = os.path.abspath(__file__)
+VERSION_FILE = os.path.join(os.path.dirname(PAGE_FILE), ".version")      # commit the page was updated to
+HELPER_STAGED = os.path.expanduser("~/transfer-netmount.new")
+UPDATE = {"t": 0, "info": None}
+UPDATE_LOCK = threading.Lock()
+
+
+def blob_id(data):
+    """Git's id for a file's content (what GitHub's API reports as a file's sha)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def file_blob(path):
+    try:
+        with open(path, "rb") as f:
+            return blob_id(f.read())
+    except OSError:
+        return None
+
+
+def gh(url, raw=False):
+    req = urllib.request.Request(url, headers={"User-Agent": "transfer-ui",
+                                               "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = r.read(5_000_000)
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            raise ValueError("GitHub is limiting requests from this address for now (60 an hour); try later")
+        raise ValueError(f"GitHub answered {e.code}")
+    except OSError as e:
+        raise ValueError(f"cannot reach GitHub: {getattr(e, 'reason', e)}")
+    return data if raw else json.loads(data)
+
+
+def update_check(fresh=False):
+    """Latest commit on main and whether this page and the root helper match it. Cached for 10 minutes
+    (GitHub allows 60 unauthenticated requests an hour)."""
+    with UPDATE_LOCK:
+        if not fresh and UPDATE["info"] and time.time() - UPDATE["t"] < 600:
+            return UPDATE["info"]
+        api = f"https://api.github.com/repos/{UPDATE_REPO}"
+        c = gh(f"{api}/commits/main")
+        sha = c["sha"]
+        files = {}
+        for key, path in (("page", "app/transfer_ui.py"), ("helper", "app/transfer_netmount.py")):
+            files[key] = gh(f"{api}/contents/{path}?ref={sha}")["sha"]
+        try:
+            with open(VERSION_FILE) as f:
+                installed = f.read().strip()[:40]
+        except OSError:
+            installed = ""
+        news = []
+        if installed and installed != sha and re.match(r"^[0-9a-f]{40}$", installed):
+            try:
+                cmp = gh(f"{api}/compare/{installed}...{sha}")
+                news = [x["commit"]["message"].splitlines()[0] for x in cmp.get("commits", [])][-15:]
+            except ValueError:
+                pass
+        page_ok = file_blob(PAGE_FILE) == files["page"]
+        if page_ok and installed != sha:
+            try:                                # this page is that commit: remember it for "what's new" later
+                with open(VERSION_FILE, "w") as f:
+                    f.write(sha + "\n")
+                installed = sha
+            except OSError:
+                pass
+        helper_ok = file_blob(NETMOUNT) == files["helper"] if os.path.exists(NETMOUNT) else None
+        info = {"commit": sha, "short": sha[:7], "date": c["commit"]["committer"]["date"],
+                "message": c["commit"]["message"].splitlines()[0], "news": news,
+                "installed": installed[:7] if page_ok or installed else "",
+                "page_current": page_ok, "helper_current": helper_ok,
+                "helper_staged": file_blob(HELPER_STAGED) == files["helper"],
+                "helper_cmd": f"sudo install -m 755 -o root -g root {HELPER_STAGED} {NETMOUNT} && rm {HELPER_STAGED}",
+                "rollback": os.path.exists(PAGE_FILE + ".prev"), "checked": int(time.time()),
+                "_blobs": files}
+        UPDATE.update(t=time.time(), info=info)
+        return info
+
+
+def fetch_verified(sha, path, want):
+    data = gh(f"https://raw.githubusercontent.com/{UPDATE_REPO}/{sha}/{path}", raw=True)
+    if blob_id(data) != want:
+        raise ValueError(f"the downloaded {path} does not match GitHub's record of it; nothing changed")
+    try:
+        compile(data, path, "exec")
+    except SyntaxError as e:
+        raise ValueError(f"the new {path} does not compile ({e}); nothing changed")
+    return data
+
+
+def api_update(body):
+    action = body.get("action", "check")
+    if action == "check":
+        return {k: v for k, v in update_check(fresh=True).items() if not k.startswith("_")}
+    if action == "rollback":
+        prev = PAGE_FILE + ".prev"
+        if not os.path.exists(prev):
+            raise ValueError("there is no previous version to go back to")
+        shutil.copy2(PAGE_FILE, PAGE_FILE + ".rolledback")
+        os.replace(prev, PAGE_FILE)
+        try:
+            os.unlink(VERSION_FILE)
+        except OSError:
+            pass
+        log.warning("page rolled back to the previous version")
+        return {**api_restart({"force": body.get("force")}), "message": "Went back to the previous version"}
+    if action != "apply":
+        raise ValueError("unknown action")
+    info = update_check(fresh=True)
+    sha, blobs, msg = info["commit"], info["_blobs"], []
+    helper_new = None
+    if info["helper_current"] is False:
+        helper_new = fetch_verified(sha, "app/transfer_netmount.py", blobs["helper"])
+    page_new = None if info["page_current"] else fetch_verified(sha, "app/transfer_ui.py", blobs["page"])
+    if page_new:
+        tmp = PAGE_FILE + ".new"
+        with open(tmp, "wb") as f:
+            f.write(page_new)
+        # Smoke test: the new file must at least start (its --help exits before serving anything).
+        r = subprocess.run([sys.executable, tmp, "--help"], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            os.unlink(tmp)
+            raise ValueError("the new version does not start (" + r.stderr.decode(errors="replace").strip()[-200:]
+                             + "); nothing changed")
+    if helper_new:
+        with open(HELPER_STAGED, "wb") as f:
+            f.write(helper_new)
+        os.chmod(HELPER_STAGED, 0o644)
+        msg.append("The root helper has an update too: it needs sudo, so it is ready in " + HELPER_STAGED)
+    if not page_new:
+        with open(VERSION_FILE, "w") as f:
+            f.write(sha + "\n")
+        UPDATE["t"] = 0
+        return {"ok": True, "restart": False,
+                "message": " ".join(msg) or "This page is already the latest version", "helper_cmd": info["helper_cmd"]
+                if helper_new else ""}
+    with LOCK:
+        active = sum(1 for i in ITEMS if i["status"] in SORT_ACTIVE)
+    if active and not body.get("force"):
+        os.unlink(PAGE_FILE + ".new")
+        raise ValueError(f"{active} file(s) are sending")
+    shutil.copy2(PAGE_FILE, PAGE_FILE + ".prev")
+    os.replace(PAGE_FILE + ".new", PAGE_FILE)
+    with open(VERSION_FILE, "w") as f:
+        f.write(sha + "\n")
+    log.warning("page updated to %s (%s)", sha[:7], info["message"])
+    msg.insert(0, f"Updated to {sha[:7]}; restarting")
+    return {**api_restart({"force": True}), "restart": True, "message": ". ".join(msg),
+            "helper_cmd": info["helper_cmd"] if helper_new else ""}
+
+
 def api_restart(body):
     """Restart the page's systemd service (to load an updated transfer_ui.py). The process exits with a
     nonzero code and systemd (Restart=on-failure) starts it again; files that were sending are queued again."""
@@ -2525,6 +2680,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, api_ssh(body))
             if path == "/api/restart":
                 return self._send(200, api_restart(body))
+            if path == "/api/update":
+                return self._send(200, api_update(body))
             if path == "/api/uipass":
                 return self._send(200, api_uipass(body))
             if path == "/api/authkeys_remove":
@@ -2760,6 +2917,11 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
     <span id="pwNote" style="flex:1 1 100%;font-size:13px;color:var(--mut)"></span>
    </div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+    <span class="nm" style="white-space:normal"><b>Updates</b> <span id="upState" style="font-size:13px;color:var(--mut)">from GitHub</span>
+     <span id="upNote" style="display:block;font-size:13px;color:var(--mut)"></span></span>
+    <button id="upRoll" hidden>Roll back</button><button id="upApply" class="pri" hidden>Update and restart</button><button id="upCheck">Check for updates</button>
+   </div>
+   <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Transfer page service</b> <span id="started" style="color:var(--mut);font-size:13px"></span><br>
      <small style="color:var(--mut)">Restart it after updating transfer_ui.py. Takes a few seconds; files that were sending start over.</small></span>
     <button id="restart" class="danger">Restart service</button>
@@ -2926,6 +3088,26 @@ $('#pwSave').onclick=async()=>{const n=$('#pwNote'),a=$('#pwNew').value;n.style.
  try{await api('/api/uipass',{current:$('#pwCur').value,new:a});for(const id of['pwCur','pwNew','pwNew2'])$('#'+id).value='';
   n.style.color='var(--ok)';n.textContent='Saved. Your browser will now ask for the new password.';setTimeout(()=>location.reload(),2500)}
  catch(e){n.textContent=e.message}};
+// ---- updates from GitHub
+function waitRestart(before,note){const t0=Date.now();const wait=async()=>{try{const s=await api('/api/status');if(s.started!==before){location.reload();return}}catch(e){}
+ if(Date.now()-t0>60000){note.textContent='Did not come back within a minute; check: journalctl -u transfer-ui';return}setTimeout(wait,1000)};setTimeout(wait,1500)}
+function sendingNow(){return (lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0}
+$('#upCheck').onclick=async()=>{const st=$('#upState'),n=$('#upNote'),b=$('#upCheck');b.disabled=true;st.textContent='checking…';
+ try{const j=await api('/api/update',{action:'check'});const when=new Date(j.date).toLocaleString();
+  if(j.page_current){st.style.color='var(--ok)';st.textContent='up to date ('+j.short+', '+when+')';$('#upApply').hidden=true}
+  else{st.style.color='var(--warn)';st.textContent='update available: '+j.short+' ('+when+')';$('#upApply').hidden=false}
+  const help=j.helper_current===false?(j.page_current?'The root helper is out of date. ':'')+(j.helper_staged?'Its update is ready; run on this machine: '+j.helper_cmd:'Its update needs sudo: press Update to get it ready, then run the command shown.'):'';
+  put(n,(j.news.length?j.news:[j.message]).slice(-6).map(m=>el('div',{},'• '+m)),help?el('div',{style:'color:var(--warn)'},help):null);
+  $('#upRoll').hidden=!j.rollback;if(j.helper_current===false&&j.page_current&&!j.helper_staged)$('#upApply').hidden=false}
+ catch(e){st.style.color='var(--bad)';st.textContent=e.message}b.disabled=false};
+$('#upApply').onclick=async()=>{const c=sendingNow(),n=$('#upNote'),b=$('#upApply');
+ if(!confirm('Download the latest version from GitHub and restart the page?'+(c?'\n\n'+c+' file(s) are sending right now; they will start over.':'')))return;
+ b.disabled=true;const before=startedAt;
+ try{const j=await api('/api/update',{action:'apply',force:c>0});put(n,el('div',{},j.message),j.helper_cmd?el('div',{style:'color:var(--warn)'},'Root helper: run on this machine: '+j.helper_cmd):null);
+  if(j.restart){$('#upState').textContent='restarting…';waitRestart(before,n)}else b.disabled=false}
+ catch(e){n.textContent=e.message;b.disabled=false}};
+$('#upRoll').onclick=async()=>{const c=sendingNow();if(!confirm('Go back to the version before the last update and restart?'+(c?'\n\n'+c+' file(s) are sending right now; they will start over.':'')))return;
+ const before=startedAt;try{await api('/api/update',{action:'rollback',force:c>0});$('#upState').textContent='restarting…';waitRestart(before,$('#upNote'))}catch(e){$('#upNote').textContent=e.message}};
 $('#restart').onclick=async()=>{const b=$('#restart');const c=(lastStatus&&((lastStatus.counts.sending||0)+(lastStatus.counts.verifying||0)))||0;
  if(!confirm(c?c+' file(s) are sending right now. They will start over after the restart. Restart anyway?':'Restart the transfer page service now?'))return;
  b.disabled=true;const before=startedAt;
