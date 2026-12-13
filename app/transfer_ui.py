@@ -2841,7 +2841,7 @@ input[type=checkbox]{width:18px;height:18px}
 .menu .mh{font-size:12px;color:var(--mut);padding:6px 10px}
 .menu button{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:6px;font-size:13px}
 .menu button:hover{background:var(--bg)}.menu button:disabled{cursor:default;opacity:.8}.menu button small{color:var(--mut)}
-#destwrap{max-width:1760px;margin:0 auto;padding:0 16px}#destwrap #destbox{margin:12px 0 0}
+#destwrap #destbox{margin:0 0 14px}
 .via{background:#2a2410;border-bottom:1px solid var(--warn);color:var(--warn);padding:8px 16px;font-size:14px;text-align:center}
 .via a{color:var(--fg);margin-left:10px}
 .st.exists{color:var(--warn)}.st.skipped{color:var(--mut)}
@@ -2880,6 +2880,8 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <span style="flex:1"></span>
  <button id="setupBtn" class="tb" title="SSH, sites, network mode, updates, restart">Setup</button>
 </div>
+<main>
+ <div id="left">
 <div id="destwrap">  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
  <b>Receiver</b>
  <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
@@ -2915,8 +2917,6 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  </div>
  <div id="tout"></div>
 </div></div>
-<main>
- <div id="left">
  <section id="choose">
   <div id="crumbs" class="crumbs"></div>
   <div id="tools" class="tools" hidden><input id="filter" type="text" placeholder="Filter this folder"></div>

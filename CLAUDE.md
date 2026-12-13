@@ -18,7 +18,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   and flags Files-app (gvfs) shares as unusable.
   A full-width `#topbar` (all widths) holds the site switcher, the Receiver status (click: menu of the last 10
   receivers that Connected, `<state>.recent`, picking one runs api_dest), a "Connection ▾" button (details box
-  `#destwrap` under the bar: receiver, transfer settings, speed tests) and Setup (wide screens only; narrow ones use the header tab). Wide screens (>=1200px)
+  `#destwrap` at the top of the left column, so only the file browser moves down: receiver, transfer settings,
+  speed tests) and Setup (wide screens only; narrow ones use the header tab). Wide screens (>=1200px)
   split it: files left, transfers right, no header. Always dark theme.
   Setup has "Restart service": the page exits with code 75 and systemd (Restart=on-failure) starts it again,
   so updates need no sudo: copy the new file into `/opt/transfer` (owned by the admin user) and press Restart.
