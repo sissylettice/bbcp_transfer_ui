@@ -2876,12 +2876,12 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 <div id="topbar">
  <select id="siteSel" class="tb" title="Operate another site's page from here" hidden></select>
  <div class="rwrap"><button id="nyc" class="tb" title="Recent receivers">Receiver: checking…</button><div id="rmenu" class="menu" hidden></div></div>
- <button id="dbtn" class="tb" title="Receiver details: address, folder, shares, keys">Receiver ▾</button>
+ <button id="dbtn" class="tb" title="Receiver, transfer settings and speed tests">Connection ▾</button>
  <span style="flex:1"></span>
- <button id="setupBtn" class="tb" title="Settings, speed tests, updates, restart">Setup</button>
+ <button id="setupBtn" class="tb" title="SSH, sites, network mode, updates, restart">Setup</button>
 </div>
 <div id="destwrap">  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
- <b>Destination</b>
+ <b>Receiver</b>
  <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
   <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
   <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
@@ -2896,6 +2896,24 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
  <div id="dsites" style="margin:8px 0 0"></div>
  <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+ <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
+ <b>Transfer settings</b>
+ <div class="tools sum" style="flex-wrap:wrap;margin:8px 0 0;padding:0">
+  <label>Streams per file <input id="streams" type="number" min="1" max="64"></label>
+  <label>Files at once <input id="jobs" type="number" min="1" max="8"></label>
+ </div>
+ <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
+ <b>Speed tests</b>
+ <p style="color:var(--mut);margin:6px 0 12px">Find out which part is the slowest: the link, the source drive or the receiver's disk. The lowest number is your ceiling. Tests slow down running transfers.</p>
+ <div class="tools" style="flex-wrap:wrap">
+  <input id="tpath" type="text" placeholder="File to read for the drive test (full path, or tick a file in the list)" style="flex:1 1 320px">
+ </div>
+ <div class="tools" style="flex-wrap:wrap">
+  <button id="tLink">Link speed</button><button id="tNet">Network (iperf3)</button>
+  <button id="tRead">Read source file</button><button id="tWrite">Write on receiver</button>
+  <button id="tAll" class="pri">Run all</button>
+ </div>
+ <div id="tout"></div>
 </div></div>
 <main>
  <div id="left">
@@ -2936,24 +2954,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <div id="right">
  <section id="tests" hidden>
   <div class="card" style="padding:14px 16px">
-   <b>Transfer settings</b>
-   <div class="tools sum" style="flex-wrap:wrap;margin:8px 0 0;padding:0">
-    <label>Streams per file <input id="streams" type="number" min="1" max="64"></label>
-    <label>Files at once <input id="jobs" type="number" min="1" max="8"></label>
-   </div>
-   <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
-   <b>Speed tests</b>
-   <p style="color:var(--mut);margin:6px 0 12px">Find out which part is the slowest: the link, the source drive or the receiver's disk. The lowest number is your ceiling. Tests slow down running transfers.</p>
-   <div class="tools" style="flex-wrap:wrap">
-    <input id="tpath" type="text" placeholder="File to read for the drive test (full path, or tick a file in the list)" style="flex:1 1 320px">
-   </div>
-   <div class="tools" style="flex-wrap:wrap">
-    <button id="tLink">Link speed</button><button id="tNet">Network (iperf3)</button>
-    <button id="tRead">Read source file</button><button id="tWrite">Write on receiver</button>
-    <button id="tAll" class="pri">Run all</button>
-   </div>
-   <div id="tout"></div>
-   <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
+   <div class="row" style="padding:0">
     <span class="nm" style="white-space:normal"><b>SSH password logins</b> <span id="sshState" style="font-size:13px;color:var(--mut)">checking…</span></span>
     <button id="sshBtn" hidden></button>
    </div>
@@ -3060,7 +3061,7 @@ function showTab(n){
  if(WIDE.matches){if(n==='tests')testsOpen=!testsOpen;$('#choose').hidden=false;$('#xfer').hidden=false;$('#tests').hidden=!testsOpen;
   $('#tabTests').classList.toggle('on',testsOpen);$('#setupBtn').classList.toggle('on',testsOpen);updateBar();poll();return}
  testsOpen=false;$('#choose').hidden=n!=='choose';$('#xfer').hidden=n!=='xfer';$('#tests').hidden=n!=='tests';$('#tabChoose').classList.toggle('on',n==='choose');$('#tabXfer').classList.toggle('on',n==='xfer');$('#tabTests').classList.toggle('on',n==='tests');updateBar();if(n==='xfer')poll()}
-$('#tabTests').onclick=()=>{loadSsh();loadKeys();loadSites();loadNet();if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||'';showTab('tests')};
+$('#tabTests').onclick=()=>{loadSsh();loadKeys();loadSites();loadNet();showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
  try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
@@ -3257,7 +3258,7 @@ async function browse(path){if(!path)return loadRoots();
  $('#crumbs').replaceChildren(...j.crumbs.flatMap((c,i)=>[i?el('span',{},'›'):null,el('a',{onclick:()=>browse(c.path)},c.name)]).filter(Boolean));
  renderList(j.truncated)}catch(e){toast(e.message)}}
 
-function testFile(e){if(e.dir||$('#tests').hidden)return;const t=$('#tpath');t.value=e.path;t.style.borderColor='var(--acc)';clearTimeout(testFile.t);testFile.t=setTimeout(()=>t.style.borderColor='',1200)}
+function testFile(e){if(e.dir||$('#destbox').hidden)return;const t=$('#tpath');t.value=e.path;t.style.borderColor='var(--acc)';clearTimeout(testFile.t);testFile.t=setTimeout(()=>t.style.borderColor='',1200)}
 // Sort by name, size or modified date (click a heading; again to reverse). Folders stay above files;
 // sorting by size orders the folders by name. Remembered in this browser.
 let fsort=JSON.parse(localStorage.getItem('fsort')||'{"k":"name","d":1}');
@@ -3294,7 +3295,8 @@ let paused=false,lastStatus=null;
 async function poll(){try{const s=await api('/api/status');lastStatus=s;if(startedAt===null){startedAt=s.started;$('#started').textContent='· running since '+new Date(s.started*1000).toLocaleString()}render(s)}catch(e){}}
 let destShown=false;
 function openDest(show){const b=$('#destbox');b.hidden=show===undefined?!b.hidden:!show;$('#dbtn').classList.toggle('on',!b.hidden);
- if(!b.hidden){loadMe();loadDestSites();if($('#dhost').value.trim())findShares()}}
+ if(!b.hidden){loadMe();loadDestSites();if($('#dhost').value.trim())findShares();
+  if(!$('#tpath').value&&sel.size)$('#tpath').value=[...sel.keys()].find(p=>!entries.some(e=>e.path===p&&e.dir))||''}}
 $('#dbtn').onclick=()=>{$('#rmenu').hidden=true;openDest()};
 function renderRecent(){const M=$('#rmenu'),r=(lastStatus&&lastStatus.recent)||[];
  put(M,el('div',{class:'mh'},r.length?'Recent receivers (pick one to switch)':'No receivers used yet'),

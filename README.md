@@ -105,11 +105,11 @@ It is safe to run again.
   logged) and installs only the exact file GitHub has for `main`. The page is plain HTTP, so on the LAN that
   password crosses the network unencrypted (through the site switcher it goes inside SSH). Update each site from its
   own page (the site switcher works for this).
-- **Speeds and settings:** the page's *Setup* panel measures link speed, iperf3, source-drive read and receiver write,
-  sets streams per file and files at once (saved), and restarts the page's service after an update.
-- **Changing the receiver:** the bar across the top holds the site switcher, the Receiver status, a *Receiver ▾*
+- **Speeds and settings:** *Connection ▾* measures link speed, iperf3, source-drive read and receiver write, and
+  sets streams per file and files at once (saved). *Setup* restarts the page's service after an update.
+- **Changing the receiver:** the bar across the top holds the site switcher, the Receiver status, a *Connection ▾*
   button and *Setup*. Click the Receiver status for the last 10 receivers that worked (pick one to switch), or
-  *Receiver ▾* for the details. It tests the connection and folder first, and lists
+  *Connection ▾* for the receiver details, transfer settings (streams, files at once) and speed tests. It tests the connection and folder first, and lists
   the network shares mounted on that machine as one-click folders.
 - bbcp is old (last upstream commit 2020). The page checks size and sha256 when bbcp exits with an error after copying.
   `--tool rclone --jobs 6` is the fallback (install with `--with-rclone`; untested at 3 Gbps).
