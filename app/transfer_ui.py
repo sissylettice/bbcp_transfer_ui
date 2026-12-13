@@ -2796,7 +2796,8 @@ PAGE = r"""<!doctype html>
 <style>
 :root{scrollbar-color:#3a3f48 transparent;color-scheme:dark;--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--mut:#9aa1ab;--line:#2c3038;--acc:#5b8cff;--ok:#34c76b;--bad:#f06a6a;--warn:#f0a53a}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;padding-bottom:150px}
-header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#stick{position:sticky;top:0;z-index:15}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 h1{font-size:18px;margin:0 8px 0 0}
 .chip{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--bg);border:1px solid var(--line);color:var(--mut)}
 .chip.ok{color:var(--ok)}.chip.bad{color:var(--bad)}
@@ -2853,7 +2854,7 @@ input[type=checkbox]{width:18px;height:18px}
 .empty{padding:28px;text-align:center;color:var(--mut)}
 .sum{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px;margin-bottom:12px}
 .sum label{font-size:13px;color:var(--mut)}.sum input[type=number]{width:64px;font:inherit;padding:5px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
-#toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;z-index:9}
+#toast{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;z-index:30}
 [hidden]{display:none!important}
 button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{background:var(--acc);border-color:var(--acc);color:#fff}
 @media(max-width:1199px){#setupBtn{display:none}}
@@ -2861,13 +2862,14 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  body{padding-bottom:20px}
  main{max-width:1760px;display:grid;grid-template-columns:minmax(0,3fr) minmax(420px,2fr);gap:18px;align-items:start}
  header{display:none}
- #right{position:sticky;top:14px;max-height:calc(100vh - 28px);overflow:auto}
+ #right{position:sticky;top:calc(var(--stick,60px) + 14px);max-height:calc(100vh - var(--stick,60px) - 28px);overflow:auto}
  #tests{margin-bottom:14px}
  #tabChoose,#tabXfer{display:none}
  #bar{position:sticky;bottom:10px;margin-top:12px;border:1px solid var(--line);border-radius:12px}
  #bar .in{max-width:none}
 }
 </style></head><body>
+<div id="stick">
 <header>
  <h1>Send files</h1>
  <nav><button id="tabChoose" class="tab on">Choose files</button><button id="tabXfer" class="tab">Transfers <span id="badge"></span></button><button id="tabTests" class="tab">Setup</button></nav>
@@ -2879,6 +2881,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <button id="dbtn" class="tb" title="Receiver, transfer settings and speed tests">Connection ▾</button>
  <span style="flex:1"></span>
  <button id="setupBtn" class="tb" title="SSH, sites, network mode, updates, restart">Setup</button>
+</div>
 </div>
 <main>
  <div id="left">
@@ -3055,6 +3058,8 @@ function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';cl
 const sel=new Map();let cur='',entries=[];
 
 const WIDE=matchMedia('(min-width:1200px)');
+// The top block (header, banner, top bar) stays on screen; the right column sticks just below it.
+new ResizeObserver(()=>document.documentElement.style.setProperty('--stick',$('#stick').offsetHeight+'px')).observe($('#stick'));
 let testsOpen=false;
 WIDE.addEventListener('change',()=>showTab('choose'));
 function showTab(n){
