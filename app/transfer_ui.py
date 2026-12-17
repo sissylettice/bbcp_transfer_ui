@@ -44,6 +44,10 @@ Network shares (NAS)
   background thread with a 3 s limit, so the page never hangs on it) with a
   "Force unmount" button, which works for any CIFS/NFS mount under /mnt or /media.
 
+Local folders
+  "Add local folder" offers a folder on this machine's own disks as an extra source (saved in
+  <state>.folders; no root needed). Folders holding the drive/share mount points are refused.
+
 Choosing the transfer program
   --tool bbcp (default) uses many TCP streams per file. --tool rclone sends each file
   over one SFTP connection (rclone must be installed on the sender; the receiver only
@@ -58,6 +62,7 @@ Needs: python3 (standard library only), bbcp on both machines, passwordless ssh.
 """
 import argparse
 import base64
+import getpass
 import hashlib
 import hmac
 import json
@@ -192,9 +197,105 @@ def check_share(path):
                               "Force-unmount it from Drives if it stays down.")
 
 
+MOUNT_PARENTS = ("/media", "/mnt", "/run/media")    # where drives and shares appear
+NO_PICK = ("/proc", "/sys", "/dev", "/run")
+MAX_FOLDERS = 20
+
+
+def folders_file():
+    return os.path.abspath(CFG.state + ".folders")
+
+
+def load_folders():
+    """Local folders added from the page (Choose files > Local folders) as extra sources."""
+    d = read_json(folders_file(), [])
+    return [p for p in d if isinstance(p, str) and p.startswith("/")][:MAX_FOLDERS] if isinstance(d, list) else []
+
+
+def under(path, parent):
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def clean_local_folder(path):
+    """A folder on this machine's own disks the page may offer as a source. Refused: the whole system or its
+    pseudo-filesystems, and folders that hold (or will hold) drives and network shares, because browsing a
+    dead NAS mount hangs. Folders on a drive or share are reachable through that drive already."""
+    p = str(path or "").strip()
+    if not p.startswith("/") or "\0" in p:
+        raise ValueError("give a full folder path, e.g. /home/ustv/test")
+    real = os.path.realpath(p)
+    if any(under(real, x) for x in NO_PICK):
+        raise ValueError(f"{real} is a system folder")
+    if any(under(m, real) for m in MOUNT_PARENTS):
+        raise ValueError(f"{real} holds the drives and network shares; pick a folder inside it instead")
+    if not os.path.isdir(real):
+        raise ValueError(f"{real} is not a folder")
+    if not os.access(real, os.R_OK | os.X_OK):
+        raise ValueError(f"this page's user ({getpass.getuser()}) can't read {real}")
+    for mp, _ in detect_mounts():
+        if under(real, mp):
+            raise ValueError(f"{real} is on {mp}, which is already listed")
+        if under(mp, real):
+            raise ValueError(f"{real} holds the mounted drive or share {mp}; pick a folder inside it instead")
+    return real
+
+
+def api_folders(action, body):
+    with LOCK:
+        lst = load_folders()
+        if action == "add":
+            real = clean_local_folder(body.get("path"))
+            if real in lst:
+                return {"ok": True, "message": f"{real} is already listed"}
+            if len(lst) >= MAX_FOLDERS:
+                raise ValueError(f"at most {MAX_FOLDERS} local folders")
+            lst.append(real)
+            msg = f"Added {real}"
+        elif action == "remove":
+            p = str(body.get("path", ""))
+            if p not in lst:
+                raise ValueError("not in the list")
+            lst.remove(p)
+            msg = f"Removed {p} from the list (its files are not touched)"
+        else:
+            raise ValueError("unknown action")
+        write_private(folders_file(), json.dumps(lst) + "\n")
+    return {"ok": True, "message": msg}
+
+
+def pick_dir(path):
+    """Subfolders of <path> for the Add local folder picker (folder names only, no files)."""
+    p = os.path.realpath(str(path or "").strip() or os.path.expanduser("~"))
+    if any(under(p, x) for x in NO_PICK) or not os.path.isdir(p):
+        p = os.path.expanduser("~")
+    check_share(p)
+    net = {mp for mp, f in detect_mounts() if f in NET_FS}
+    dirs = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                # No stat: is_dir uses the directory listing's own type, so a dead NAS mount point can't hang it.
+                if e.name.startswith(".") or e.path in net or not e.is_dir(follow_symlinks=False):
+                    continue
+                if any(under(e.path, x) for x in NO_PICK):
+                    continue
+                dirs.append(e.name)
+    except OSError as e:
+        raise ValueError(f"can't open {p}: {e.strerror}")
+    dirs.sort(key=str.casefold)
+    try:
+        clean_local_folder(p)
+        why = ""
+    except ValueError as e:
+        why = str(e)
+    return {"path": p, "parent": os.path.dirname(p) if p != "/" else "", "dirs": dirs[:2000],
+            "home": os.path.expanduser("~"), "ok": not why, "why": why}
+
+
 def allowed_roots():
     roots = {os.path.realpath(r) for r in CFG.roots}
     roots.update(mp for mp, _ in detect_mounts())
+    roots.update(p for p in load_folders() if os.path.isdir(p))
     return sorted(roots, key=len, reverse=True)
 
 
@@ -219,7 +320,7 @@ def get_roots():
         except OSError:
             continue
         out.append({"name": os.path.basename(path) or path, "path": path,
-                    "kind": kinds.get(path, "folder"), "total": du.total, "free": du.free})
+                    "kind": kinds.get(path, "local folder"), "total": du.total, "free": du.free})
     out.sort(key=lambda r: r["name"].lower())
     return out
 
@@ -2705,6 +2806,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"devices": list_devices()})
             if u.path == "/api/remote_shares":
                 return self._send(200, remote_shares(q.get("host", [""])[0]))
+            if u.path == "/api/folders":
+                return self._send(200, {"folders": [{"path": p, "exists": os.path.isdir(p)} for p in load_folders()]})
+            if u.path == "/api/pickdir":
+                return self._send(200, pick_dir(q.get("path", [""])[0]))
             if u.path == "/api/shares":
                 return self._send(200, {"shares": list_shares(), "available": os.path.exists(NETMOUNT)})
             if u.path == "/api/status":
@@ -2772,6 +2877,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, api_mount(str(body.get("dev", ""))))
             if path == "/api/eject":
                 return self._send(200, api_eject(str(body.get("dev", ""))))
+            if path.startswith("/api/folder_"):
+                return self._send(200, api_folders(path[len("/api/folder_"):], body))
             if path.startswith("/api/share_"):
                 return self._send(200, api_shares(path[len("/api/share_"):], body))
             if path.startswith("/api/") and path[5:] in (
@@ -2941,6 +3048,14 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
     </div>
     <div class="tools"><button id="shSave" class="pri">Mount and save</button><button id="shCancel">Cancel</button><span id="shNote" style="font-size:13px;color:var(--mut)"></span></div>
     <small style="color:var(--mut)">Mounted on <b>this</b> machine at /mnt/&lt;name&gt; and mounted again after a restart. Use an IP address for the NAS (.local names often fail at boot). To receive into a NAS, add it on the receiving machine's own page, then set the Receiver folder to /mnt/&lt;name&gt;.</small>
+   </div>
+   <h3 style="margin:18px 0 8px;display:flex;align-items:center;gap:10px">Local folders <button id="lfAddBtn" style="font-size:13px;padding:4px 10px">Add local folder</button></h3>
+   <div id="lfList"></div>
+   <div id="lfForm" class="card" style="padding:12px 16px;margin-top:10px" hidden>
+    <div class="tools"><button id="lfUp" title="Parent folder">↑</button><button id="lfHome">Home</button><input id="lfPath" type="text" placeholder="/home/user/folder" style="flex:1 1 260px"><button id="lfGo">Open</button></div>
+    <div id="lfDirs" class="card" style="max-height:260px;overflow:auto;margin:8px 0"></div>
+    <div class="tools"><button id="lfSave" class="pri">Add this folder</button><button id="lfCancel">Cancel</button><span id="lfNote" style="font-size:13px;color:var(--mut)"></span></div>
+    <small style="color:var(--mut)">A folder on <b>this</b> machine's own disks (for example for testing), offered as a source next to the drives. Files moved after sending go into its own "move sent files to" folder. Folders that hold the drives or network shares (/mnt, /media) can't be added.</small>
    </div>
   </div>
  </section>
@@ -3228,12 +3343,13 @@ async function loadRoots(quiet){cur='';entries=[];$('#tools').hidden=true;$('#cr
  const tiles=j.roots.map(r=>{if(r.dead)return el('div',{class:'card tile dead'},el('b',{},r.name),el('small',{class:'bad'},r.kind+' · not responding (NAS off or unreachable)'),el('div',{},el('small',{},r.path)),el('button',{style:'margin-top:8px',onclick:()=>forceUnmount(r.path)},'Force unmount'));
   const dv=byMp[r.path];return el('div',{class:'card tile',onclick:()=>browse(r.path)},el('b',{},r.name),el('small',{},r.kind+' · '+fb(r.free)+' free of '+fb(r.total)),el('div',{},el('small',{},r.path)),dv?el('button',{style:'margin-top:8px',onclick:ev=>{ev.stopPropagation();eject(dv.dev)}},'Eject'):null)});
  put(v,
-  tiles.length?el('div',{class:'tiles'},tiles):el('div',{class:'card empty'},'No mounted drives or shares yet. Plug in a drive and mount it below, or mount a NAS share on this machine (under /mnt), or start the app with --roots.'),
+  tiles.length?el('div',{class:'tiles'},tiles):el('div',{class:'card empty'},'No mounted drives or shares yet. Plug in a drive and mount it below, add a network share or a local folder below.'),
   un.length?el('h3',{style:'margin:18px 0 8px'},'Plugged in, not mounted'):null,
   un.length?el('div',{class:'card'},un.map(x=>el('div',{class:'row'},el('span',{class:'nm'},'🔌 '+x.label+' · '+x.fstype),el('span',{class:'meta'},fb(x.size)),el('button',{class:'pri',onclick:()=>mountDev(x.dev)},'Mount')))):null)}
  catch(e){if(!quiet)v.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}
  loadShares()}
 async function loadShares(){$('#shares').hidden=cur!=='';if(cur!=='')return;
+ loadFolders();
  try{const j=await api('/api/shares');const L=$('#shList');
   if(!j.available){$('#shAddBtn').hidden=true;L.replaceChildren(el('div',{class:'card empty'},'Mounting network shares from this page is not set up on this machine. Run install.sh again.'));return}
   $('#shAddBtn').hidden=false;
@@ -3243,6 +3359,29 @@ async function loadShares(){$('#shares').hidden=cur!=='';if(cur!=='')return;
    s.dead?el('button',{onclick:()=>forceUnmount(s.path)},'Force unmount'):s.mounted?el('button',{onclick:()=>shareAct('unmount',s.name)},'Unmount'):el('button',{class:'pri',onclick:()=>shareAct('mount',s.name)},'Mount'),
    el('button',{onclick:()=>{if(confirm('Remove '+s.name+'? It is unmounted and forgotten on this machine (files on the NAS are not touched).'))shareAct('remove',s.name)}},'Remove')))):'')}
  catch(e){}}
+async function loadFolders(){if(cur!=='')return;
+ try{const j=await api('/api/folders');
+  $('#lfList').replaceChildren(j.folders.length?el('div',{class:'card'},j.folders.map(f=>el('div',{class:'row'},
+   el('span',{class:'nm'},'📁 '+f.path),
+   el('span',{class:'meta',style:'color:var(--'+(f.exists?'ok':'bad')+')'},f.exists?'available':'missing'),
+   el('button',{onclick:async()=>{if(!confirm('Remove '+f.path+' from the list? Its files are not touched.'))return;
+    try{const r=await api('/api/folder_remove',{path:f.path});toast(r.message);loadRoots(true)}catch(e){toast(e.message)}}},'Remove')))):'')}
+ catch(e){}}
+let lfCur='';
+async function lfOpen(path){const n=$('#lfNote');n.style.color='';n.textContent='';
+ try{const j=await api('/api/pickdir?path='+encodeURIComponent(path||''));lfCur=j.path;$('#lfPath').value=j.path;$('#lfUp').disabled=!j.parent;$('#lfUp').dataset.p=j.parent;
+  $('#lfSave').disabled=!j.ok;if(!j.ok){n.textContent=j.why;n.style.color='var(--warn)'}
+  $('#lfDirs').replaceChildren(...(j.dirs.length?j.dirs.map(d=>el('div',{class:'row',style:'cursor:pointer',onclick:()=>lfOpen((j.path==='/'?'':j.path)+'/'+d)},el('span',{class:'nm'},'📁 '+d))):[el('div',{class:'empty'},'No subfolders')]))}
+ catch(e){n.textContent=e.message;n.style.color='var(--bad)'}}
+$('#lfAddBtn').onclick=()=>{const f=$('#lfForm');f.hidden=!f.hidden;if(!f.hidden)lfOpen(lfCur)};
+$('#lfCancel').onclick=()=>{$('#lfForm').hidden=true};
+$('#lfUp').onclick=()=>lfOpen($('#lfUp').dataset.p);
+$('#lfHome').onclick=()=>lfOpen('');
+$('#lfGo').onclick=()=>lfOpen($('#lfPath').value.trim());
+$('#lfPath').onkeydown=e=>{if(e.key==='Enter')lfOpen($('#lfPath').value.trim())};
+$('#lfSave').onclick=async()=>{const b=$('#lfSave');b.disabled=true;
+ try{const j=await api('/api/folder_add',{path:lfCur});toast(j.message);$('#lfForm').hidden=true;loadRoots(true)}
+ catch(e){$('#lfNote').textContent=e.message;$('#lfNote').style.color='var(--bad)'}b.disabled=false};
 async function forceUnmount(path){if(!confirm('Force-unmount '+path+'?\n\nIts server is not answering. The share is cut off right away: anything still reading from it gets an error, and files on the NAS are not touched. The empty folder stays; shares added on this page can be mounted again with Mount once the NAS is back.'))return;
  try{toast('Unmounting…');const j=await api('/api/share_forceunmount',{path});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 async function shareAct(action,name){try{toast(action==='mount'?'Mounting…':'Working…');const j=await api('/api/share_'+action,{name});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}

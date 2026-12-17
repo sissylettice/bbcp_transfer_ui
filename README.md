@@ -49,6 +49,11 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   remounts it after a restart. Use the NAS's IP address. To receive into a NAS, add the share on the receiving
   machine's page and set the Receiver folder to `/mnt/<name>`. Don't use shares opened in the Files app
   (`/run/user/.../gvfs/...`): bbcp can't write to them.
+- **Local folders:** *Choose files* > *Local folders* > *Add local folder* offers a folder on the machine's own disks
+  (for example a test folder) as a source next to the drives. A picker browses the folders; type a path to jump.
+  The page user must be able to read it. Folders that hold drives or shares (`/`, `/mnt`, `/media`) and system folders
+  (`/proc`, `/sys`, `/dev`, `/run`) are refused. *Remove* only takes it off the list. "Move sent files to" puts sent
+  files in a folder inside the chosen one. The list is per machine (`<state>.folders`).
 - **NAS offline:** its shares show as *not responding* (checked with a 3-second limit so the page doesn't hang), with a
   *Force unmount* button. It works on any SMB/NFS share under `/mnt` or `/media`.
 

@@ -45,6 +45,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   `detect_mounts()` uses /proc/mounts paths as-is. Dead shares get "Force unmount" (helper `forceunmount PATH`:
   umount2 with MNT_FORCE|MNT_DETACH, any CIFS/NFS mount under /mnt or /media). Seen 2026-12-11: NAS 192.168.103.213
   dropped off and `ls /mnt` hung on both machines.
+  Local folders (Choose files > Local folders, user asked 2026-12-16 for remote-install testing): `<state>.folders`
+  (list of real paths, max 20, no root needed) joins `allowed_roots()`; `clean_local_folder` refuses /proc /sys /dev
+  /run, any ancestor of /media /mnt /run/media (incl. /), folders on or holding a detected mount; picker
+  `/api/pickdir` lists subfolder names only (no stat, skips NET_FS mount points).
   No `x-systemd.automount` (autofs is hidden from the page). gvfs (Files-app) mounts don't work with bbcp.
 - Page password comes from `$TRANSFER_UI_PASSWORD` (`/etc/transfer-ui.env`, mode 600), not argv.
   Setup > Page password changes it (current password required; helper `uipass` gets the new one as JSON on stdin and
