@@ -3392,7 +3392,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> Sites only (behind a router)</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
-     <select id="nmIface" style="flex:1 1 220px"></select>
+     <select id="nmIface" style="flex:1 1 220px" hidden></select>
      <button id="nmApply" class="pri">Apply</button>
     </div>
     <div id="nmPend" class="conflicts" style="margin-top:8px" hidden>
@@ -3564,7 +3564,7 @@ async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');cl
   if(!nmTouched){const guess=(j.ifaces.find(i=>j.self_wan&&i.addrs.includes(j.self_wan))||{}).name;
    sel.replaceChildren(...j.ifaces.map(i=>el('option',{value:i.name},i.name+' · '+(i.addrs.join(', ')||'no address')+(i.up?'':' · down')+(i.name===j.via_iface?' · this page is open through it':''))));
    sel.value=cur.iface||guess||(j.ifaces.find(i=>i.name!==j.via_iface)||{}).name||'';
-   for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===cur.mode}
+   for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===cur.mode;nmIfaceShow()}
   const who=j.peers_wanted.length?peerText(j,j.peers_wanted):'';
   if(cur.mode==='wan'){st.style.color='var(--ok)';st.textContent='· WAN on '+cur.iface+': only '+(cur.peers.length?peerText(j,cur.peers):'nobody')+' can connect there'+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
   else if(cur.mode==='ports'){st.style.color='var(--ok)';st.textContent='· Sites only: TCP '+j.base+' to '+(j.base+2)+' only from '+(cur.peers.length?peerText(j,cur.peers):'nobody')+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
@@ -3578,7 +3578,8 @@ async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');cl
     if(left<=0){clearInterval(nmTick);setTimeout(loadNet,2500)}};tick();nmTick=setInterval(tick,1000)}
   else P.hidden=true}
  catch(e){st.textContent='· '+e.message}}
-for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{nmTouched=true};
+function nmIfaceShow(){const r=document.querySelector('input[name=nmMode]:checked');$('#nmIface').hidden=!r||r.value!=='wan'}
+for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{nmTouched=true;nmIfaceShow()};
 $('#nmIface').onchange=()=>{nmTouched=true};
 $('#nmApply').onclick=async()=>{const r=document.querySelector('input[name=nmMode]:checked');if(!r)return;
  const mode=r.value,iface=$('#nmIface').value,b=$('#nmApply');
