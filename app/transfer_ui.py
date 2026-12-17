@@ -1318,12 +1318,35 @@ def wan_mode():
     return net_current()["mode"] == "wan"
 
 
+_ON_LINK = {}                   # address -> (directly reachable?, when checked)
+
+
+def on_link(addr):
+    """True if <addr> is on one of this machine's own networks (its route has no gateway), so a site's LAN address
+    is only used from the same LAN. Names (not IPs) count as reachable."""
+    try:
+        ipaddress.ip_address(addr)
+    except ValueError:
+        return True
+    hit = _ON_LINK.get(addr)
+    if hit and time.time() - hit[1] < 60:
+        return hit[0]
+    try:
+        r = subprocess.run(["ip", "-o", "route", "get", addr], capture_output=True, text=True, timeout=5)
+        ok = r.returncode == 0 and " via " not in r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        ok = True               # can't tell (no ip command): keep the old choice
+    _ON_LINK[addr] = (ok, time.time())
+    return ok
+
+
 def site_ssh(x, sites=None):
     """(user@address, port) for reaching site x from here: its public (WAN) address on the base port in WAN mode
-    (or when it has no LAN address), otherwise its LAN address; always on the base port, which every site
+    (or when it has no LAN address, or that address is not on one of this machine's networks), otherwise its LAN
+    address; always on the base port, which every site
     redirects to its sshd. ~/.ssh/config.d/transfer-ui.conf gives plain "ssh <address>" (bbcp too) the same port."""
     sites = sites or load_sites()
-    if x["wan"] and (wan_mode() or not x["lan"]):
+    if x["wan"] and (wan_mode() or not x["lan"] or not on_link(x["lan"])):
         return f"{x['user']}@{x['wan']}", sites["base_port"]
     return f"{x['user']}@{x['lan']}", sites["base_port"]          # every site address uses the base port
 

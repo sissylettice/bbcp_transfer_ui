@@ -90,6 +90,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   with a remote source and -n it uses the typed IP). `remote_wrapped` = setsid + `cat <&3` watcher that kills the
   group when ssh's stdin closes (run_tool keeps stdin=PIPE open). Bench-tested 2026-12-16: tunnel, stale-session
   kill, 2 GB space-named pull with sha256 match, cancel stops bbcp on both ends.
+  `site_ssh` uses a site's LAN address only if `on_link` (`ip route get` has no `via`), else its WAN address
+  (fixed 2026-12-16: a LAN-mode tunnel site dialled the other site's private address).
   Site `alias` (optional, <=40 chars, no < > or control chars) is display-only; `name` stays the ID (URLs, matching).
   Sync = `sync_sites` (pull all, `merge_lists`, push to those that differ; `sync_loop`: 3 s after `save_sites`, then
   every 120 s). Per entry `t` (ms of last change; ties -> higher list `version`), `removed` {name: t} tombstones
