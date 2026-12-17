@@ -70,6 +70,11 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   - Sites add themselves after a successful Connect, each with the address the other side saw (private = LAN,
     public = WAN). A key added with plain `ssh-copy-id` also adds a site, named from the key's comment. Existing
     entries are only filled in, never overwritten.
+- **Network mode Sites only:** for a machine behind a router (pfSense etc.) that forwards TCP 5030-5032 to it.
+  On every network port, those three ports (and SSH arriving through 5030) let in only the other sites' LAN and WAN
+  addresses, and the list follows *Sites*. Nothing else is filtered: the page, Cockpit and port 22 from the LAN keep
+  working. The router must keep the original source address on the forward (pfSense port forwards do). Like WAN
+  mode, it is tried for 1 minute until *Keep*, and the SSH password window opens 5030 to anyone for new sites.
 - **No incoming connections:** for a site behind a firewall with no port forwarding, tick *No incoming
   connections* on its entry (*Edit*). That site then keeps an SSH tunnel open to every other site, and the others
   reach it through that tunnel: site switcher, sync, and sending to it. When another site sends to it, the page

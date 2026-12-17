@@ -80,6 +80,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   are per [host]:port); WAN filter allows SSH only as `tcp dport 22 ct status dnat` (= arrived on 5030).
   Key back (user asked 2026-12-12): `announce_to` also prints the other machine's `~/.ssh/id_ed25519.pub` (made if
   missing) as `TUIKEY ...`; `add_auth_key` appends it here (.bak, atomic, 600) and marks it known for take_new_keys.
+  Network mode `ports` ("Sites only", user asked 2026-12-17: server behind pfSense forwarding 5030-5032; UFW would
+  need port 22 rules because of the redirect, and wouldn't follow Sites): helper input chain on all ifaces, lo +
+  established accepted, peers on 22-with-dnat and base+1/+2, window rule, then `counter drop comment "ports mode"`
+  for those ports only; `live_mode` from that comment. `wan_mode()` (prefer WAN addresses) stays mode == "wan".
   Site `nat` ("No incoming connections", user asked 2026-12-16: sender behind a firewall without forwarding):
   `rtunnel_loop` on that site keeps `ssh -R 127.0.0.1:<tunnel_port(name)>:127.0.0.1:22 <other>` (port = 20000 +
   crc32(lower name) % 20000) running `RTUN_SH` (notes its sshd session $PPID in `~/.config/transfer-ui/rtun/`;

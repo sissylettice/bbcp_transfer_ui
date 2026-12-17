@@ -1834,7 +1834,8 @@ def api_net_set(body, local_ip=""):
                              "cut you off. Pick the port that has the public address, or open the page through "
                              "the LAN port.")
     st = net_helper(["apply"], {"mode": mode, "iface": iface, "base": sites["base_port"], "peers": peers})
-    log.warning("network mode: trying %s%s for %ds", mode.upper(), f" on {iface}" if mode == "wan" else "",
+    log.warning("network mode: trying %s%s for %ds", {"ports": "SITES ONLY"}.get(mode, str(mode).upper()),
+                f" on {iface}" if mode == "wan" else "",
                 max(0, st.get("until", 0) - st.get("now", 0)))
     return api_net(local_ip)
 
@@ -3386,9 +3387,10 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
-    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
+    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
+     <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> Sites only (behind a router)</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
      <select id="nmIface" style="flex:1 1 220px"></select>
      <button id="nmApply" class="pri">Apply</button>
@@ -3484,7 +3486,7 @@ async function loadSsh(){const st=$('#sshState'),b=$('#sshBtn');clearInterval(ss
   const keys=' · '+j.keys+' key'+(j.keys===1?'':'s')+' can log in as '+j.user;b.hidden=false;
   if(j.passwords&&j.expires){const end=Date.now()+(j.expires-j.now)*1000;st.style.color='var(--warn)';
    const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
-    st.textContent='· allowed for '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' more, or until a new key arrives'+(j.wan_open?' · SSH open to anyone on the WAN port':'')+keys;
+    st.textContent='· allowed for '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' more, or until a new key arrives'+(j.wan_open?' · SSH (port 5030) open to anyone':'')+keys;
     if(left<=0){clearInterval(sshTick);setTimeout(loadSsh,3000)}};
    tick();sshTick=setInterval(tick,1000);sshPoll=setTimeout(()=>{if(!$('#tests').hidden)loadSsh()},3000);b.textContent='Turn off now';b.className=''}
   else if(j.wan_open&&j.expires){const end=Date.now()+(j.expires-j.now)*1000;st.style.color='var(--warn)';
@@ -3525,7 +3527,7 @@ async function loadSites(){try{sitesData=await api('/api/sites');renderSites();c
  if(y){const bad=Object.entries(y.report).filter(([k,v])=>v!=='ok');$('#stNote').textContent=(bad.length?bad.map(([k,v])=>k+': '+v).join(' · '):'In sync with '+(Object.keys(y.report).join(', ')||'no other sites'))+' (checked '+new Date(y.t*1000).toLocaleTimeString()+'; syncs by itself every 2 minutes and after each change)'}}
  catch(e){$('#stNote').textContent=e.message}}
 function renderSites(){const j=sitesData,L=$('#sitesList');
- $('#stPorts').textContent='Ports '+j.base_port+'–'+(j.base_port+2)+' (SSH, bbcp, iperf3) between sites; port 22 is not used · this machine is in '+(j.mode==='wan'?'WAN':'LAN')+' mode';
+ $('#stPorts').textContent='Ports '+j.base_port+'–'+(j.base_port+2)+' (SSH, bbcp, iperf3) between sites; port 22 is not used · this machine is in '+({wan:'WAN',ports:'Sites only',lan:'LAN'}[j.mode]||'LAN')+' mode';
  L.replaceChildren(...(j.sites.length?j.sites.map(x=>el('div',{class:'row',style:'padding:6px 0'},
   el('span',{class:'nm',style:'white-space:normal'},el('b',{},label(x)),x.alias?el('span',{style:'color:var(--mut)'},' ('+x.name+')'):null,x.self?el('span',{style:'color:var(--ok)'},' · this machine'):null,el('br'),
    el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.nat?' · no incoming connections':'')+(x.self?'':x.via_tunnel?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:''))),
@@ -3556,7 +3558,7 @@ async function loadDestSites(){try{const j=await api('/api/sites');const others=
 let nmTick=null,nmTouched=false;
 function peerText(j,ips){return ips.map(ip=>(j.peer_names[ip]?j.peer_names[ip]+' (':'')+ip+(j.peer_names[ip]?')':'')).join(', ')}
 async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');clearInterval(nmTick);
- try{const j=await api('/api/net');$('#nmPorts').textContent=j.base+' to '+(j.base+2);
+ try{const j=await api('/api/net');$('#nmPorts').textContent=j.base+' to '+(j.base+2);for(const x of document.querySelectorAll('.nmP'))x.textContent=j.base+' to '+(j.base+2);
   if(j.error){st.textContent='· '+j.error;st.style.color='var(--mut)';$('#nmCtl').hidden=true;P.hidden=true;n.textContent='';return}
   $('#nmCtl').hidden=false;const cur=j.pending||j.kept,sel=$('#nmIface');
   if(!nmTouched){const guess=(j.ifaces.find(i=>j.self_wan&&i.addrs.includes(j.self_wan))||{}).name;
@@ -3565,13 +3567,14 @@ async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');cl
    for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===cur.mode}
   const who=j.peers_wanted.length?peerText(j,j.peers_wanted):'';
   if(cur.mode==='wan'){st.style.color='var(--ok)';st.textContent='· WAN on '+cur.iface+': only '+(cur.peers.length?peerText(j,cur.peers):'nobody')+' can connect there'+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
+  else if(cur.mode==='ports'){st.style.color='var(--ok)';st.textContent='· Sites only: TCP '+j.base+' to '+(j.base+2)+' only from '+(cur.peers.length?peerText(j,cur.peers):'nobody')+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
   else{st.style.color='var(--mut)';st.textContent='· LAN'+(j.live?'':' · port '+j.base+' is not set up yet (restart the page after installing the helper)')}
-  put(n,cur.mode==='lan'?(who?'WAN mode would let in: '+who+'.':'No other site has a WAN address yet, so WAN mode would let nobody in.'):null,
+  put(n,cur.mode==='lan'?(who?'WAN and Sites only would let in: '+who+'.':'No other site has an address yet, so WAN and Sites only would let nobody in.'):null,
    j.not_ip.length?el('div',{style:'color:var(--warn)'},'Not IP addresses, so the firewall cannot let them in: '+j.not_ip.join(', ')+'. Use the public IP under Sites.'):null,
    !j.self?el('div',{style:'color:var(--warn)'},'This machine is not in the Sites list (by address or name), so its own WAN address may be counted as a peer.'):null);
   if(j.pending){const end=Date.now()+(j.until-j.now)*1000,to=j.kept.mode.toUpperCase();P.hidden=false;
    const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
-    $('#nmLeft').textContent='Trying '+(j.pending.mode==='wan'?'WAN on '+j.pending.iface:'LAN')+'. If this page and the transfers still work, press Keep. Otherwise it goes back to '+to+' in '+left+' s.';
+    $('#nmLeft').textContent='Trying '+(j.pending.mode==='wan'?'WAN on '+j.pending.iface:j.pending.mode==='ports'?'Sites only':'LAN')+'. If this page and the transfers still work, press Keep. Otherwise it goes back to '+to+' in '+left+' s.';
     if(left<=0){clearInterval(nmTick);setTimeout(loadNet,2500)}};tick();nmTick=setInterval(tick,1000)}
   else P.hidden=true}
  catch(e){st.textContent='· '+e.message}}
@@ -3579,8 +3582,9 @@ for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{n
 $('#nmIface').onchange=()=>{nmTouched=true};
 $('#nmApply').onclick=async()=>{const r=document.querySelector('input[name=nmMode]:checked');if(!r)return;
  const mode=r.value,iface=$('#nmIface').value,b=$('#nmApply');
+ if(mode==='ports'&&!confirm('Switch to Sites only?\n\nOn every network port, TCP '+$('#nmPorts').textContent+' (SSH, bbcp, iperf3) then only lets in the other sites. Nothing else is blocked: this page, Cockpit and port 22 from the LAN keep working. A machine that is not a site yet needs the SSH password window to connect the first time.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;
  if(mode==='wan'&&!confirm('Switch to WAN mode on '+iface+'?\n\nOn that port only the other sites can connect, on TCP '+$('#nmPorts').textContent+'. This page, Cockpit and everything else there will be blocked. Other ports (LAN) are not affected.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;
- b.disabled=true;try{await api('/api/net',{action:'apply',mode,iface});nmTouched=false;toast(mode==='wan'?'WAN mode on: press Keep within a minute':'LAN mode: press Keep within a minute')}catch(e){toast(e.message)}b.disabled=false;loadNet()};
+ b.disabled=true;try{await api('/api/net',{action:'apply',mode,iface});nmTouched=false;toast({wan:'WAN mode on',ports:'Sites only on',lan:'LAN mode'}[mode]+': press Keep within a minute')}catch(e){toast(e.message)}b.disabled=false;loadNet()};
 $('#nmKeep').onclick=async()=>{try{await api('/api/net',{action:'keep'});toast('Kept')}catch(e){toast(e.message)}loadNet()};
 $('#nmBack').onclick=async()=>{try{await api('/api/net',{action:'revert'});toast('Gone back')}catch(e){toast(e.message)}nmTouched=false;loadNet()};
 $('#pwBtn').onclick=()=>{const f=$('#pwForm');f.hidden=!f.hidden;if(!f.hidden)$('#pwCur').focus()};

@@ -165,7 +165,7 @@ def ssh_status():
     user = pwd.getpwuid(int(uid)).pw_name if uid.isdigit() else ""
     _path, keys = user_keys()
     cur = read_net()
-    wan = (cur["pending"] or cur["kept"])["mode"] == "wan"
+    wan = (cur["pending"] or cur["kept"])["mode"] in ("wan", "ports")       # a filter that the window opens
     return {"ok": True, "passwords": passwords, "user": user, "keys": keys,
             "managed": os.path.exists(SSHD_CONF), "expires": ssh_expires() if ssh_window_open() else None,
             "now": int(time.time()), "window": SSH_WINDOW, "wan": wan,
@@ -206,7 +206,7 @@ def wan_ssh(open_):
     """Open (window on) or close SSH to anyone on the WAN port. Only matters in WAN mode."""
     st = read_net()
     cur = st["pending"] or st["kept"]
-    if cur["mode"] == "wan":
+    if cur["mode"] in ("wan", "ports"):
         nft_load(cur, ssh_open=open_)
 
 
@@ -309,8 +309,8 @@ def clean_net(d):
     if not isinstance(d, dict):
         raise Fail("bad input")
     mode = d.get("mode")
-    if mode not in ("lan", "wan"):
-        raise Fail("mode must be lan or wan")
+    if mode not in ("lan", "wan", "ports"):
+        raise Fail("mode must be lan, wan or ports")
     try:
         base = int(d.get("base", 5030))
     except (TypeError, ValueError):
@@ -320,6 +320,8 @@ def clean_net(d):
     iface = str(d.get("iface") or "")
     if iface and (not IFACE_RE.match(iface) or iface == "lo"):
         raise Fail("bad network port name")
+    if mode == "ports":
+        iface = ""                  # every port: only the transfer ports are filtered
     if mode == "wan":
         if not iface:
             raise Fail("choose the WAN network port")
@@ -389,7 +391,32 @@ def ruleset(c, ssh_open=False):
                 f"    ip6 saddr @peers6 tcp dport {{ {b + 1}, {b + 2} }} accept"] + \
                (["    tcp dport 22 ct status dnat accept comment \"SSH password window: anyone, base port\""]
                 if ssh_open else []) + ["    counter drop", "  }"]
+    elif c["mode"] == "ports":
+        # "Sites only": for a machine behind a router that forwards the transfer ports to it. Every port, but
+        # only the transfer ports are filtered: other sites in, anyone else dropped; everything else untouched.
+        out += peer_sets(c) + [
+            "  chain input {", "    type filter hook input priority filter - 10; policy accept;",
+            '    iifname "lo" accept',
+            "    ct state established,related accept",
+            "    ip saddr @peers4 tcp dport 22 ct status dnat accept",
+            "    ip6 saddr @peers6 tcp dport 22 ct status dnat accept",
+            f"    ip saddr @peers4 tcp dport {{ {b + 1}, {b + 2} }} accept",
+            f"    ip6 saddr @peers6 tcp dport {{ {b + 1}, {b + 2} }} accept"] + \
+            (["    tcp dport 22 ct status dnat accept comment \"SSH password window: anyone, base port\""]
+             if ssh_open else []) + [
+            '    tcp dport 22 ct status dnat counter drop comment "ports mode"',
+            f'    tcp dport {{ {b + 1}, {b + 2} }} counter drop comment "ports mode"', "  }"]
     return "\n".join(out + ["}"]) + "\n"
+
+
+def peer_sets(c):
+    out = []
+    v4 = [p for p in c["peers"] if ":" not in p]
+    v6 = [p for p in c["peers"] if ":" in p]
+    for name, typ, els in (("peers4", "ipv4_addr", v4), ("peers6", "ipv6_addr", v6)):
+        out += [f"  set {name} {{", f"    type {typ};"] + \
+               ([f"    elements = {{ {', '.join(els)} }}"] if els else []) + ["  }"]
+    return out
 
 
 def nft_load(c, ssh_open=None):
@@ -436,10 +463,11 @@ def stop_revert_timer():
 def net_status():
     st = read_net()
     live = run(NFT, "list", "table", "inet", "transfer_ui", timeout=20)
-    m = re.search(r"counter packets (\d+) bytes (\d+) drop", live.stdout)
-    return {"ok": True, **st, "now": int(time.time()), "live": live.returncode == 0,
-            "live_mode": "wan" if "chain input" in live.stdout else ("lan" if live.returncode == 0 else None),
-            "dropped": int(m.group(1)) if m else 0}
+    drops = re.findall(r"counter packets (\d+) bytes \d+ drop", live.stdout)
+    mode = ("ports" if "ports mode" in live.stdout else "wan" if "chain input" in live.stdout
+            else "lan" if live.returncode == 0 else None)
+    return {"ok": True, **st, "now": int(time.time()), "live": live.returncode == 0, "live_mode": mode,
+            "dropped": sum(int(d) for d in drops)}
 
 
 def risky(a, b):
