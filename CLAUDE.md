@@ -92,6 +92,9 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   kill, 2 GB space-named pull with sha256 match, cancel stops bbcp on both ends.
   `site_ssh` uses a site's LAN address only if `on_link` (`ip route get` has no `via`), else its WAN address
   (fixed 2026-12-16: a LAN-mode tunnel site dialled the other site's private address).
+  Two nat sites (`direct()` False): skipped in sync and Receiver buttons, refused in api_dest; switcher uses
+  `switch_routes` = `-J <open site> -p tunnel_port(x) HostKeyAlias ... user@127.0.0.1`, and on "Permission denied"
+  `key_via` appends this machine's key on x by running ssh on the open site (`ADD_KEY_SH`, ed25519 lines only).
   Site `alias` (optional, <=40 chars, no < > or control chars) is display-only; `name` stays the ID (URLs, matching).
   Sync = `sync_sites` (pull all, `merge_lists`, push to those that differ; `sync_loop`: 3 s after `save_sites`, then
   every 120 s). Per entry `t` (ms of last change; ties -> higher list `version`), `removed` {name: t} tombstones

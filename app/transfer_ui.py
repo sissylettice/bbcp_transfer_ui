@@ -826,7 +826,14 @@ def api_copy_key(body):
 
 def api_dest(body):
     """Change the receiver (user@ip) and/or folder from the page, after testing it."""
-    host = remember_ssh_host(norm_host(body.get("host", "")))
+    host = norm_host(body.get("host", ""))
+    sites = load_sites()
+    addr = host.rpartition("@")[2]
+    x = next((x for x in sites["sites"] if addr and addr in (x["lan"], x["wan"])), None)
+    if x and not direct(x, sites):
+        raise ValueError(f"{x['alias'] or x['name']} and this machine both take no incoming connections, so files "
+                         "can't go directly between them")
+    host = remember_ssh_host(host)
     folder = str(body.get("folder", "")).strip().rstrip("/") or "/"
     if not folder.startswith("/") or any(c in folder for c in "\n\r\0"):
         raise ValueError("folder must be a full path starting with /")
@@ -1146,7 +1153,7 @@ SITE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 ADDR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 SITES_LOCK = threading.Lock()
 SITE_PATH_RE = re.compile(r"^/site/([A-Za-z0-9][A-Za-z0-9_-]{0,31})(/.*)?$")
-TUNNELS = {}                    # site name -> {"proc", "port", "host"}
+TUNNELS = {}                    # site name -> {"proc", "port", "args"}
 TUNNEL_LOCK = threading.Lock()
 PEER_TOKENS = {}                # site name -> that site's peer token (read over ssh)
 
@@ -1380,6 +1387,49 @@ def via_tunnel(x, sites=None):
     return bool(me) and me["name"] != x["name"] and not me.get("nat")
 
 
+def direct(x, sites=None):
+    """False if this machine and site x both take no incoming connections: they can't connect to each other
+    (sync and sending skip the pair; the site switcher goes through an open site, see switch_routes)."""
+    me = self_site(sites or load_sites())
+    return not (me and x.get("nat") and me.get("nat") and me["name"] != x["name"])
+
+
+def switch_routes(x, sites):
+    """ssh arguments for reaching site x's sshd for the site switcher: direct, or (both sites take no incoming
+    connections) through each open site in turn, into the tunnel x keeps to it."""
+    if direct(x, sites):
+        return [site_ssh_args(x, sites)]
+    me = self_site(sites)
+    out = []
+    for y in sites["sites"]:
+        if y.get("nat") or y["name"] in (x["name"], me["name"]):
+            continue
+        host, port = site_ssh(y, sites)
+        out.append(["-J", f"{host}:{port}", "-p", str(tunnel_port(x["name"])),
+                    "-o", f"HostKeyAlias=transfer-ui-{x['name']}", "-o", "CheckHostIP=no",
+                    "-o", "StrictHostKeyChecking=accept-new", f"{x['user']}@127.0.0.1"])
+    return out
+
+
+ADD_KEY_SH = ('umask 077; mkdir -p ~/.ssh; IFS= read -r k; case "$k" in "ssh-ed25519 "*) ;; *) exit 3;; esac; '
+              'grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || printf "%s\\n" "$k" >> ~/.ssh/authorized_keys')
+
+
+def key_via(route, x):
+    """Put this machine's key on site x through the open site in <route> (which can already log in to x through
+    x's tunnel). It doesn't widen trust: this machine can already log in to that open site, and it to x."""
+    jump = route[1].rsplit(":", 1)
+    inner = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-p", str(tunnel_port(x["name"])),
+             "-o", f"HostKeyAlias=transfer-ui-{x['name']}", "-o", "CheckHostIP=no",
+             "-o", "StrictHostKeyChecking=accept-new", f"{x['user']}@127.0.0.1", ADD_KEY_SH]
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-p", jump[1], jump[0],
+                        " ".join(shlex.quote(a) for a in inner)], input=my_pubkey() + "\n",
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode == 0:
+        log.info("added this machine's key on %s through %s", x["name"], jump[0])
+    return r.returncode == 0
+
+
 def tunnel_listening(name):
     try:
         with socket.create_connection(("127.0.0.1", tunnel_port(name)), timeout=0.5):
@@ -1473,7 +1523,7 @@ def tunnel_note(x, sites, me):
     if via_tunnel(x, sites):
         return "reached through its tunnel: " + ("up" if tunnel_listening(x["name"]) else "down")
     if x.get("nat") and me.get("nat"):
-        return "can't reach: both sites take no incoming connections"
+        return "no direct connection (both take no incoming connections): site switcher only, through an open site"
     return ""
 
 
@@ -1524,7 +1574,8 @@ def api_sites():
     for x in sites["sites"]:
         host, port = site_ssh(x, sites)
         out.append({**x, "reach": host, "ssh_port": port, "self": bool(me and x["name"] == me["name"]),
-                    "tunnel": tunnel_note(x, sites, me), "via_tunnel": via_tunnel(x, sites)})
+                    "tunnel": tunnel_note(x, sites, me), "via_tunnel": via_tunnel(x, sites),
+                    "direct": direct(x, sites)})
     return {**sites, "sites": out, "self": me["name"] if me else None, "mode": net_current()["mode"],
             "sync": SYNC["last"],
             "hostname": socket.gethostname()}
@@ -1566,7 +1617,8 @@ def sync_sites():
     list differs. Runs a few seconds after a change here, every 2 minutes, and from the Sync button."""
     sites = load_sites()
     me = self_site(sites)
-    others = [x for x in sites["sites"] if not me or x["name"] != me["name"]]
+    # Sites this one can't connect to (both take no incoming connections) get the changes through the others.
+    others = [x for x in sites["sites"] if (not me or x["name"] != me["name"]) and direct(x, sites)]
     lists, theirs, report = [sites], {}, {}
     for x in others:
         try:
@@ -1591,7 +1643,7 @@ def sync_sites():
             write_private(SITES_FILE, json.dumps({**merged, "version": now_ms()}, indent=1) + "\n")
     text = json.dumps(merged, indent=1) + "\n"
     me = self_site(merged)
-    for x in [x for x in merged["sites"] if not me or x["name"] != me["name"]]:
+    for x in [x for x in merged["sites"] if (not me or x["name"] != me["name"]) and direct(x, merged)]:
         if report.get(x["name"], "ok") != "ok" or (theirs.get(x["name"]) and same_list(theirs[x["name"]], merged)):
             continue
         try:
@@ -2052,41 +2104,62 @@ def free_port():
 
 
 def tunnel_to(name):
-    """Local port of an ssh tunnel to site <name>'s page (127.0.0.1:8080 there), started if needed."""
+    """Local port of an ssh tunnel to site <name>'s page (127.0.0.1:8080 there), started if needed. Tries each
+    route (switch_routes); through an open site, this machine's key is put on <name> first if it isn't there."""
     x, sites = find_site(name)
-    host = site_ssh(x, sites)
+    routes = switch_routes(x, sites)
+    if not routes:
+        raise ValueError(f"cannot reach {name}: it takes no incoming connections and there is no open site to "
+                         "go through")
     with TUNNEL_LOCK:
         t = TUNNELS.get(name)
-        if t and t["proc"].poll() is None and t["host"] == host:
+        if t and t["proc"].poll() is None and t["args"] in routes:
             return t["port"]
-        if t:
-            stop_tool(t["proc"]) if t["proc"].poll() is None else None
-        port = free_port()
-        proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                                 "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                                 "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=8",
-                                 "-L", f"127.0.0.1:{port}:127.0.0.1:{getattr(CFG, 'port', 8080)}",
-                                 *site_ssh_args(x, sites)],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                start_new_session=True)
-        TUNNELS[name] = {"proc": proc, "port": port, "host": host}
-    end = time.time() + 10
+        if t and t["proc"].poll() is None:
+            stop_tool(t["proc"])
+        TUNNELS.pop(name, None)
+    err = ""
+    for args in routes:
+        for attempt in (1, 2):
+            port, e = _start_tunnel(name, args)
+            if port:
+                return port
+            err = e
+            if attempt == 1 and args[0] == "-J" and "Permission denied" in e and key_via(args, x):
+                continue                    # key added through the open site: try once more
+            break
+    raise ValueError(f"cannot reach {name}: {err}")
+
+
+def _start_tunnel(name, args):
+    port = free_port()
+    proc = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=8",
+                             "-L", f"127.0.0.1:{port}:127.0.0.1:{getattr(CFG, 'port', 8080)}", *args],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    end = time.time() + 12
     while time.time() < end:
         if proc.poll() is not None:
-            raise ValueError(f"cannot reach {name}: " + (proc.stderr.read().decode(errors="replace").strip()
-                                                         or "ssh failed")[-200:])
+            return None, (proc.stderr.read().decode(errors="replace").strip() or "ssh failed")[-200:]
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return port
+                with TUNNEL_LOCK:
+                    TUNNELS[name] = {"proc": proc, "port": port, "args": args}
+                return port, ""
         except OSError:
             time.sleep(0.2)
-    raise ValueError(f"timed out connecting to {name}")
+    stop_tool(proc)
+    return None, "timed out"
 
 
 def site_token(name, fresh=False):
     if fresh or name not in PEER_TOKENS:
         x, sites = find_site(name)
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *site_ssh_args(x, sites),
+        t = TUNNELS.get(name)
+        args = t["args"] if t else switch_routes(x, sites)[0]
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *args,
                             "cat ~/.config/transfer-ui/peer_token"], capture_output=True, text=True, timeout=20)
         tok = r.stdout.strip()
         if r.returncode != 0 or len(tok) < 32:
@@ -3475,7 +3548,7 @@ $('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#
 $('#stSync').onclick=async()=>{const b=$('#stSync'),n=$('#stNote');b.disabled=true;n.textContent='Syncing…';
  try{const j=await api('/api/sites_sync',{});sitesData=j;renderSites();loadSwitcher();
   n.textContent=Object.entries(j.report).map(([k,v])=>k+': '+v).join(' · ')||'No other sites in the list.'}catch(e){n.textContent=e.message}b.disabled=false};
-async function loadDestSites(){try{const j=await api('/api/sites');const others=j.sites.filter(x=>!x.self);
+async function loadDestSites(){try{const j=await api('/api/sites');const others=j.sites.filter(x=>!x.self&&x.direct!==false);
  put($('#dsites'),others.length?el('span',{style:'font-size:13px;color:var(--mut);margin-right:6px'},'Sites:'):null,
   ...others.map(x=>el('button',{style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:'Send to '+label(x)+' ('+x.name+', '+x.reach+(x.ssh_port!==22?', port '+x.ssh_port:'')+')',
    onclick:()=>{$('#dhost').value=x.reach;findShares();$('#dnote').textContent='Pick a folder on '+label(x)+' (or type one), then Connect.'}},'🏢 '+label(x))))}catch(e){}}

@@ -76,7 +76,9 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   starts bbcp on the receiving site, which fetches the file itself (`bbcp -z`), so the data connection goes out from
   the receiving site to the sender's port 5031. The sender must therefore take incoming connections (ports
   5030-5032 forwarded) and have its WAN address in *Sites*. The iperf3 test works the same way round. Two sites
-  that both take no incoming connections can't reach each other. The Sites list shows each tunnel's state. Update
+  that both take no incoming connections can't send to each other: they sync through the open sites, aren't
+  offered as Receivers to each other, and the site switcher reaches the other one through an open site (adding
+  this machine's key there the first time, through that open site). The Sites list shows each tunnel's state. Update
   every site's page before ticking it (older pages drop the setting when they sync).
 - **Network mode (LAN/WAN):** for a machine whose network port has the public address itself (no NAT router). WAN mode
   on that port drops everything except TCP 5030-5032 from the other sites' addresses, replies to this machine's own
