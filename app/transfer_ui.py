@@ -80,6 +80,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import ipaddress
@@ -523,6 +524,8 @@ def iperf_port():
 
 
 def _iperf(reverse):
+    if receiver_site():
+        return _iperf_pull(reverse)
     srv = subprocess.Popen(["ssh", *SSH_OPTS, CFG.host, f"timeout 45 iperf3 -s -1 -p {iperf_port()}"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     time.sleep(2)
@@ -535,6 +538,31 @@ def _iperf(reverse):
             return None, (r.stderr or r.stdout or "iperf3 failed").strip()[-200:]
         if "error" in j:
             return None, j["error"]
+        return j["end"]["sum_received"]["bits_per_second"] / 1e6 / 8, ""
+    finally:
+        try:
+            srv.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+
+
+def _iperf_pull(reverse):
+    """iperf3 with a receiver that takes no incoming connections: the server runs here, the client there."""
+    addr = pull_address().rpartition("@")[2]
+    srv = subprocess.Popen(["timeout", "45", "iperf3", "-s", "-1", "-p", str(iperf_port())],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    try:
+        # sender to receiver (reverse=False) = this server sends = client -R there
+        r = subprocess.run(["ssh", *SSH_OPTS, CFG.host, f"iperf3 -c {shlex.quote(addr)} -p {iperf_port()} -P 8 "
+                            f"-t 10 -J{'' if reverse else ' -R'}"], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        try:
+            j = json.loads(r.stdout)
+        except ValueError:
+            return None, (r.stderr or r.stdout or "iperf3 failed").strip()[-200:]
+        if "error" in j:
+            return None, j["error"] + f" (the receiver connects to {addr} port {iperf_port()} here)"
         return j["end"]["sum_received"]["bits_per_second"] / 1e6 / 8, ""
     finally:
         try:
@@ -1201,6 +1229,7 @@ def clean_sites(data):
             raise ValueError(f"{name}: the alias may not contain < > or control characters")
         names.add(name.lower())
         out.append({"name": name, "alias": alias, "user": user, "lan": lan, "wan": wan,
+                    "nat": bool(x.get("nat")),          # takes no incoming connections: keeps tunnels out
                     "t": int(x.get("t") or 0)})                        # last change (ms), for merging
     removed = {}                                                       # name -> when removed (ms)
     rm = data.get("removed")
@@ -1211,7 +1240,7 @@ def clean_sites(data):
             "sites": out, "removed": removed}
 
 
-SITE_FIELDS = ("alias", "user", "lan", "wan")
+SITE_FIELDS = ("alias", "user", "lan", "wan", "nat")
 
 
 def now_ms():
@@ -1301,7 +1330,152 @@ def site_ssh(x, sites=None):
 
 def site_ssh_args(x, sites=None):
     host, port = site_ssh(x, sites)
+    if via_tunnel(x, sites):
+        return [host]           # ~/.ssh/config.d/transfer-ui.conf sends this address into the site's tunnel
     return ["-p", str(port), host] if port != 22 else [host]
+
+
+# --------------------------------------- sites that take no incoming connections (no port forwarding)
+# Such a site (A, "nat" in its entry) keeps an SSH connection open to every other site (B) with a reverse forward:
+# B's 127.0.0.1:<tunnel_port(A)> leads to A's sshd. B's ssh config sends A's addresses there, so B's page, sync,
+# site switcher and transfers reach A as usual. Data can't go to A, so B starts bbcp *on A* (through the tunnel)
+# with -z: A pulls the file from B's base+1 port (A connects out; B must take incoming connections).
+RTUNNELS = {}                   # on A: other site name -> {"proc", "args", "start", "err", "up"}
+RTUNNEL_LOCK = threading.Lock()
+
+
+def tunnel_port(name):
+    """Port on the other sites' loopback that leads to site <name>'s sshd (the same on every site)."""
+    return 20000 + zlib.crc32(name.lower().encode()) % 20000
+
+
+def via_tunnel(x, sites=None):
+    """True if this machine reaches site x through the tunnel x keeps to it."""
+    if not x.get("nat"):
+        return False
+    me = self_site(sites or load_sites())
+    return bool(me) and me["name"] != x["name"] and not me.get("nat")
+
+
+def tunnel_listening(name):
+    try:
+        with socket.create_connection(("127.0.0.1", tunnel_port(name)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+# The tunnel's command on the other site notes its sshd session ($PPID, owned by the page user) in
+# ~/.config/transfer-ui/rtun/<name>.<pid>. After a dropped connection that session can hold the port for a long
+# time; STALE_TUNNEL_SH ends it (only sshd processes of this user), so the new tunnel can take the port.
+RTUN_DIR = "~/.config/transfer-ui/rtun"
+RTUN_SH = "d=" + RTUN_DIR + "; mkdir -p $d; : > $d/{name}.$PPID; exec sleep infinity"
+STALE_TUNNEL_SH = ("for f in " + RTUN_DIR + "/{name}.*; do [ -e \"$f\" ] || continue; p=${{f##*.}}; "
+                   "if [ \"$(stat -c %u /proc/$p 2>/dev/null)\" = \"$(id -u)\" ]; then "
+                   "case \"$(cat /proc/$p/comm 2>/dev/null)\" in sshd*) kill \"$p\" && echo \"$p\";; esac; fi; "
+                   "rm -f \"$f\"; done")
+
+
+def rtunnel_loop():
+    """On a site marked "no incoming connections": keep a reverse tunnel to every other site that takes them."""
+    time.sleep(8)
+    wait = {}
+    while True:
+        try:
+            sites = load_sites()
+            me = self_site(sites)
+            want = {}
+            if me and me.get("nat"):
+                for x in sites["sites"]:
+                    if x["name"] != me["name"] and not x.get("nat"):
+                        want[x["name"]] = site_ssh_args(x, sites)
+            with RTUNNEL_LOCK:
+                for name in list(RTUNNELS):
+                    t = RTUNNELS[name]
+                    if name not in want or t["args"] != want[name]:
+                        if t["proc"] and t["proc"].poll() is None:
+                            stop_tool(t["proc"])
+                        del RTUNNELS[name]
+            for name, args in want.items():
+                with RTUNNEL_LOCK:
+                    t = RTUNNELS.get(name)
+                if t and t["proc"] and t["proc"].poll() is None:
+                    if not t["up"] and time.time() - t["start"] > 4:
+                        t["up"], t["err"] = True, ""
+                        log.info("tunnel to %s is up (its port %d leads here)", name, tunnel_port(me["name"]))
+                    continue
+                if t and t["proc"]:                     # ended: note why, then try again after a pause
+                    err = (t["proc"].stderr.read() or b"").decode(errors="replace").strip()
+                    t["proc"], t["up"] = None, False
+                    t["err"] = err.splitlines()[-1][-200:] if err else "connection closed"
+                    log.warning("tunnel to %s ended: %s", name, t["err"])
+                    if "forwarding failed" in err:      # its old session still holds the port there
+                        subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *args,
+                                        STALE_TUNNEL_SH.format(name=me["name"])],
+                                       capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+                    wait[name] = time.time() + min(60, 5 + 10 * t.get("fails", 0))
+                    t["fails"] = t.get("fails", 0) + 1
+                if time.time() < wait.get(name, 0):
+                    continue
+                proc = subprocess.Popen(
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                     "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=no",
+                     "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
+                     "-R", f"127.0.0.1:{tunnel_port(me['name'])}:127.0.0.1:22", *args,
+                     RTUN_SH.format(name=me["name"])],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    start_new_session=True)
+                with RTUNNEL_LOCK:
+                    old = RTUNNELS.get(name) or {}
+                    RTUNNELS[name] = {"proc": proc, "args": args, "start": time.time(), "up": False,
+                                      "err": old.get("err", ""), "fails": old.get("fails", 0) if not old.get(
+                                          "up") else 0}
+            for name, t in RTUNNELS.items():
+                if t["up"]:
+                    t["fails"] = 0
+        except Exception:  # noqa: BLE001  (never stop the keeper)
+            log.exception("tunnel keeper")
+        time.sleep(2)
+
+
+def tunnel_note(x, sites, me):
+    """Short state of the tunnel between this machine and site x, for the Sites list ("" if none)."""
+    if not me or x["name"] == me["name"]:
+        return ""
+    if me.get("nat") and not x.get("nat"):
+        t = RTUNNELS.get(x["name"])
+        if t and t["up"]:
+            return "tunnel up"
+        return "tunnel down" + (": " + t["err"] if t and t["err"] else " (starting)")
+    if via_tunnel(x, sites):
+        return "reached through its tunnel: " + ("up" if tunnel_listening(x["name"]) else "down")
+    if x.get("nat") and me.get("nat"):
+        return "can't reach: both sites take no incoming connections"
+    return ""
+
+
+def receiver_site():
+    """The receiver's site entry when it is reached through its tunnel (takes no incoming connections), else None."""
+    sites = load_sites()
+    x = next((x for x in sites["sites"] if CFG.ssh_host and CFG.ssh_host in (x["lan"], x["wan"])), None)
+    return x if x and via_tunnel(x, sites) else None
+
+
+def pull_address():
+    """user@address the tunnelled receiver uses to fetch from this machine (its own outgoing connection)."""
+    me = self_site(load_sites())
+    if not me or not (me["wan"] or me["lan"]):
+        raise ValueError("this machine needs its own entry in Setup > Sites (with its WAN address) to send to a "
+                         "site that takes no incoming connections")
+    return f"{me['user']}@{me['wan'] or me['lan']}"
+
+
+def remote_wrapped(cmd):
+    """Shell command for the receiver that runs <cmd> in its own process group and kills that group when the
+    ssh connection goes away (Cancel here kills ssh; the copy there must stop too). ssh's stdin must stay open."""
+    return ("exec 3<&0; setsid " + cmd + " </dev/null & p=$!; "
+            "{ cat <&3 >/dev/null; kill -KILL -- -$p; } >/dev/null 2>&1 & w=$!; "
+            "wait $p; rc=$?; kill $w 2>/dev/null; exit $rc")
 
 
 def site_label(name):
@@ -1326,7 +1500,8 @@ def api_sites():
     out = []
     for x in sites["sites"]:
         host, port = site_ssh(x, sites)
-        out.append({**x, "reach": host, "ssh_port": port, "self": bool(me and x["name"] == me["name"])})
+        out.append({**x, "reach": host, "ssh_port": port, "self": bool(me and x["name"] == me["name"]),
+                    "tunnel": tunnel_note(x, sites, me), "via_tunnel": via_tunnel(x, sites)})
     return {**sites, "sites": out, "self": me["name"] if me else None, "mode": net_current()["mode"],
             "sync": SYNC["last"],
             "hostname": socket.gethostname()}
@@ -1489,11 +1664,19 @@ def remember_ssh_host(host):
 def write_ssh_config(sites):
     """Make ssh (and bbcp, which runs ssh) use the base port for every other site and every receiver."""
     hosts = site_hosts(sites)
-    if not hosts and not os.path.exists(SSH_CONF_D):
+    tun = [x for x in sites["sites"] if via_tunnel(x, sites)]
+    if not hosts and not tun and not os.path.exists(SSH_CONF_D):
         return
     text = ("# managed by transfer-ui: other sites and receivers are reached on the transfer SSH port, which\n"
             "# each machine redirects to its own sshd (so site-to-site SSH never needs port 22). Rewritten when\n"
             "# the sites list changes. accept-new: the port-22 host key entry doesn't cover [host]:port.\n")
+    for x in tun:               # sites with no incoming connections: through the tunnel they keep to this machine
+        addrs = [a for a in (x["lan"], x["wan"]) if a]
+        hosts = [h for h in hosts if h not in addrs]
+        text += (f"# {x['name']} takes no incoming connections: its tunnel to this machine\n"
+                 "Host " + " ".join(addrs) + f"\n    HostName 127.0.0.1\n    Port {tunnel_port(x['name'])}\n"
+                 f"    HostKeyAlias transfer-ui-{x['name']}\n    CheckHostIP no\n"
+                 "    StrictHostKeyChecking accept-new\n")
     if hosts:
         text += ("Host " + " ".join(hosts) + f"\n    Port {sites['base_port']}\n"
                  "    StrictHostKeyChecking accept-new\n")
@@ -1671,7 +1854,8 @@ def merge_site(sites, name, user, addr, public=None):
     if x is None:
         if not name:
             return False
-        sites["sites"].append({"name": name, "alias": "", "user": user, "lan": addr if kind == "lan" else "",
+        sites["sites"].append({"name": name, "alias": "", "nat": False, "user": user,
+                               "lan": addr if kind == "lan" else "",
                                "wan": addr if kind == "wan" else (pub or ""), "t": now_ms()})
         sites.get("removed", {}).pop(name.lower(), None)
         return True
@@ -2080,8 +2264,9 @@ def stop_tool(proc):
 
 def run_tool(it, cmd):
     # Own process group (start_new_session), so Cancel can stop bbcp and everything it started.
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-                            start_new_session=True)
+    # stdin stays an open pipe: a copy started on the receiver (remote_wrapped) stops when it closes.
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            bufsize=0, start_new_session=True)
     it["_proc"] = proc
     tail, buf = [], b""
     while True:
@@ -2100,6 +2285,7 @@ def run_tool(it, cmd):
             if m:
                 progress(it, min(int(m.group(1)), 100))
     rc = proc.wait()
+    proc.stdin.close()
     it["_proc"] = None
     return rc, " | ".join(tail)[-300:]
 
@@ -2246,7 +2432,13 @@ def build_cmd(src, tmp):
            "-s", str(CFG.streams), "-w", CFG.window, "-P", "2"]
     if CFG.checksum:
         cmd += ["-E", "md5="]
-    return cmd + shlex.split(CFG.bbcp_extra) + [src, f"{CFG.host}:{tmp}"]
+    cmd += shlex.split(CFG.bbcp_extra)
+    if receiver_site():
+        # The receiver takes no incoming connections: run bbcp there (through its tunnel) and let it pull the
+        # file with -z, so the data connection goes from the receiver to this machine's base+1 port.
+        pull = cmd[:1] + ["-z"] + cmd[1:] + [f"{pull_address()}:{src}", tmp]
+        return ["ssh", *SSH_OPTS, CFG.host, remote_wrapped(" ".join(shlex.quote(a) for a in pull))]
+    return cmd + [src, f"{CFG.host}:{tmp}"]
 
 
 def verify_after_error(it, tmp):
@@ -3087,6 +3279,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <input id="stUser" type="text" placeholder="user (ustv)" style="flex:0 1 90px">
      <input id="stLan" type="text" placeholder="LAN address" style="flex:1 1 130px">
      <input id="stWan" type="text" placeholder="WAN (public) address" style="flex:1 1 150px">
+     <label style="font-size:13px;color:var(--mut)" title="For a site behind a firewall with no port forwarding: it keeps a tunnel to the other sites, which reach it (and send to it) through that tunnel"><input id="stNat" type="checkbox"> No incoming connections</label>
      <button id="stAdd">Add site</button><button id="stCancel" hidden>Cancel</button>
     </div>
     <div class="tools" style="margin:8px 0 0;flex-wrap:wrap;align-items:center">
@@ -3239,18 +3432,19 @@ function renderSites(){const j=sitesData,L=$('#sitesList');
  $('#stPorts').textContent='Ports '+j.base_port+'–'+(j.base_port+2)+' (SSH, bbcp, iperf3) between sites; port 22 is not used · this machine is in '+(j.mode==='wan'?'WAN':'LAN')+' mode';
  L.replaceChildren(...(j.sites.length?j.sites.map(x=>el('div',{class:'row',style:'padding:6px 0'},
   el('span',{class:'nm',style:'white-space:normal'},el('b',{},label(x)),x.alias?el('span',{style:'color:var(--mut)'},' ('+x.name+')'):null,x.self?el('span',{style:'color:var(--ok)'},' · this machine'):null,el('br'),
-   el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.self?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:'')))),
+   el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.nat?' · no incoming connections':'')+(x.self?'':x.via_tunnel?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:''))),
+   x.tunnel?el('small',{style:'display:block;color:var(--'+(/up$|tunnel up/.test(x.tunnel)?'ok':'warn')+')'},x.tunnel):null),
   el('button',{title:'Change alias, user or addresses (the name '+x.name+' stays)',onclick:()=>editSite(x)},'Edit'),
   el('button',{onclick:()=>{if(confirm('Remove '+label(x)+' from the sites list? (Sync to tell the other sites.)'))saveSites(j.sites.filter(y=>y.name!==x.name))}},'Remove'))):
   [el('div',{class:'empty',style:'padding:8px 0'},'No sites yet. Add this machine and the others below, then Sync.')]))}
-async function saveSites(list,base){try{sitesData=await api('/api/sites_save',{base_port:base||sitesData.base_port,sites:list.map(({name,alias,user,lan,wan})=>({name,alias:alias||'',user,lan,wan}))});renderSites();loadSwitcher();loadDestSites();$('#stNote').textContent='Saved. Sending it to the other sites in a few seconds…';setTimeout(loadSites,9000);return true}catch(e){$('#stNote').textContent=e.message;return false}}
+async function saveSites(list,base){try{sitesData=await api('/api/sites_save',{base_port:base||sitesData.base_port,sites:list.map(({name,alias,user,lan,wan,nat})=>({name,alias:alias||'',user,lan,wan,nat:!!nat}))});renderSites();loadSwitcher();loadDestSites();$('#stNote').textContent='Saved. Sending it to the other sites in a few seconds…';setTimeout(loadSites,9000);return true}catch(e){$('#stNote').textContent=e.message;return false}}
 let stEditing=null;
 const stFields=['stName','stAlias','stUser','stLan','stWan'];
-function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;
+function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;$('#stNat').checked=!!x.nat;
  $('#stAdd').textContent='Save site';$('#stAdd').className='pri';$('#stCancel').hidden=false;$('#stAlias').focus();$('#stNote').textContent='Editing '+label(x)+'. The name stays '+x.name+' (it is the site\'s ID).'}
-function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
+function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stNat').checked=false;$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
 $('#stCancel').onclick=()=>{stReset();$('#stNote').textContent=''};
-$('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim()};
+$('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim(),nat:$('#stNat').checked};
  if(!x.name){$('#stName').focus();return}
  if(!stEditing&&sitesData.sites.some(y=>y.name.toLowerCase()===x.name.toLowerCase())){$('#stNote').textContent='There is already a site called '+x.name+': use its Edit button.';return}
  const list=stEditing?sitesData.sites.map(y=>y.name===stEditing?{...y,...x,name:y.name}:y):[...sitesData.sites,x];
@@ -3662,6 +3856,7 @@ def main():
     threading.Thread(target=ssh_window_check, daemon=True).start()
     threading.Thread(target=net_watch, daemon=True).start()
     threading.Thread(target=sync_loop, daemon=True).start()
+    threading.Thread(target=rtunnel_loop, daemon=True).start()
 
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True

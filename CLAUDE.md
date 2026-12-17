@@ -80,6 +80,16 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   are per [host]:port); WAN filter allows SSH only as `tcp dport 22 ct status dnat` (= arrived on 5030).
   Key back (user asked 2026-12-12): `announce_to` also prints the other machine's `~/.ssh/id_ed25519.pub` (made if
   missing) as `TUIKEY ...`; `add_auth_key` appends it here (.bak, atomic, 600) and marks it known for take_new_keys.
+  Site `nat` ("No incoming connections", user asked 2026-12-16: sender behind a firewall without forwarding):
+  `rtunnel_loop` on that site keeps `ssh -R 127.0.0.1:<tunnel_port(name)>:127.0.0.1:22 <other>` (port = 20000 +
+  crc32(lower name) % 20000) running `RTUN_SH` (notes its sshd session $PPID in `~/.config/transfer-ui/rtun/`;
+  on "forwarding failed" `STALE_TUNNEL_SH` kills that stale session: `ss -p` can't see it). Others' ssh config maps
+  its addresses to HostName 127.0.0.1 + that port + HostKeyAlias transfer-ui-<name> (`site_ssh_args` then omits -p).
+  Sending to it: `build_cmd` runs `ssh <rcv> remote_wrapped("bbcp -z ... <me.user>@<me.wan or lan>:<src> <tmp>")`
+  (bbcp -z with a local source would hand the receiver this machine's own address: `MyAddr`, private behind NAT;
+  with a remote source and -n it uses the typed IP). `remote_wrapped` = setsid + `cat <&3` watcher that kills the
+  group when ssh's stdin closes (run_tool keeps stdin=PIPE open). Bench-tested 2026-12-16: tunnel, stale-session
+  kill, 2 GB space-named pull with sha256 match, cancel stops bbcp on both ends.
   Site `alias` (optional, <=40 chars, no < > or control chars) is display-only; `name` stays the ID (URLs, matching).
   Sync = `sync_sites` (pull all, `merge_lists`, push to those that differ; `sync_loop`: 3 s after `save_sites`, then
   every 120 s). Per entry `t` (ms of last change; ties -> higher list `version`), `removed` {name: t} tombstones

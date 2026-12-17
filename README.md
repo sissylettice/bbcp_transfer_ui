@@ -68,6 +68,14 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   - Sites add themselves after a successful Connect, each with the address the other side saw (private = LAN,
     public = WAN). A key added with plain `ssh-copy-id` also adds a site, named from the key's comment. Existing
     entries are only filled in, never overwritten.
+- **No incoming connections:** for a site behind a firewall with no port forwarding, tick *No incoming
+  connections* on its entry (*Edit*). That site then keeps an SSH tunnel open to every other site, and the others
+  reach it through that tunnel: site switcher, sync, and sending to it. When another site sends to it, the page
+  starts bbcp on the receiving site, which fetches the file itself (`bbcp -z`), so the data connection goes out from
+  the receiving site to the sender's port 5031. The sender must therefore take incoming connections (ports
+  5030-5032 forwarded) and have its WAN address in *Sites*. The iperf3 test works the same way round. Two sites
+  that both take no incoming connections can't reach each other. The Sites list shows each tunnel's state. Update
+  every site's page before ticking it (older pages drop the setting when they sync).
 - **Network mode (LAN/WAN):** for a machine whose network port has the public address itself (no NAT router). WAN mode
   on that port drops everything except TCP 5030-5032 from the other sites' addresses, replies to this machine's own
   connections, and ping/path-MTU ICMP. Other ports are not filtered.
