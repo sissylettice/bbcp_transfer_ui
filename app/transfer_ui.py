@@ -3432,8 +3432,8 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
     <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
     <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. LAN also tells the other sites that they can't connect to this machine (no port forwards, no public IP), so it keeps a tunnel to them and they reach it through that. Test: no firewall, like LAN, but the other sites connect to it directly (for machines on the same network); switching between LAN and Test takes effect at once. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
-     <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
      <label style="font-size:14px" title="For machines on the same network (bench): no firewall, like LAN, but the other sites connect to this one directly instead of through a tunnel"><input type="radio" name="nmMode" value="test"> Test</label>
+     <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> Sites only (behind a router)</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
      <select id="nmIface" style="flex:1 1 220px" hidden></select>
