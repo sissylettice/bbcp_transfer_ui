@@ -1860,6 +1860,23 @@ def net_helper(args, payload=None):
         raise
 
 
+def is_public(addr):
+    try:
+        return ipaddress.ip_address(addr).is_global
+    except ValueError:
+        return False
+
+
+def route_dev(addr):
+    """The network port this machine sends to <addr> through ("" if unknown)."""
+    try:
+        r = subprocess.run(["ip", "-o", "route", "get", addr], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r"\bdev (\S+)", r.stdout)
+    return m.group(1) if m and r.returncode == 0 else ""
+
+
 def api_net(local_ip=""):
     sites = load_sites()
     peers, bad = wan_peers(sites)
@@ -1873,6 +1890,10 @@ def api_net(local_ip=""):
     return {**st, "ifaces": ifaces, "base": sites["base_port"], "peers_wanted": peers,
             "peer_names": {ip: names.get(ip, "") for ip in peers}, "not_ip": bad,
             "self": me["name"] if me else None, "self_wan": me["wan"] if me else "", "test": CFG.net_test,
+            # WAN mode needs replies to the internet to leave by the WAN port: a second port with its own
+            # default gateway (seen 2026-12-17: a 1G port switched on) sends them out there, and every
+            # connection to the WAN address times out. Checked for the internet and each public peer.
+            "routes": {ip: route_dev(ip) for ip in ["1.1.1.1"] + [p for p in peers if is_public(p)]},
             "via_iface": next((i["name"] for i in ifaces if local_ip in i["addrs"]), "")}
 
 
@@ -3481,6 +3502,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <b id="nmLeft"></b><button id="nmKeep" class="pri">Keep</button><button id="nmBack">Go back now</button>
     </div>
     <div id="nmNote" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+    <div id="nmRoute" class="note" style="margin-top:8px" hidden></div>
     <small style="color:var(--mut);display:block;line-height:1.5;margin-top:8px">Pick how this machine is connected to the internet:<br>
      <b>Test</b>: machines on the same network (bench). No firewall; the other sites connect directly.<br>
      <b>LAN</b>: no port forwards and no public IP. No firewall; this machine keeps a tunnel to the other sites and they reach it through that.<br>
@@ -3653,16 +3675,26 @@ async function loadDestSites(){try{const j=await api('/api/sites');const others=
   ...others.map(x=>el('button',{style:'font-size:13px;padding:4px 10px;margin:0 6px 6px 0',title:'Send to '+label(x)+' ('+x.name+', '+x.reach+(x.ssh_port!==22?', port '+x.ssh_port:'')+')',
    onclick:()=>{$('#dhost').value=x.reach;findShares();$('#dnote').textContent='Pick a folder on '+label(x)+' (or type one), then Connect.'}},'🏢 '+label(x))))}catch(e){}}
 // ---- LAN / WAN mode
-let nmTick=null,nmTouched=false;
+let nmTick=null,nmTouched=false,nmLast=null;
+// WAN mode: warn when replies to the internet (or to a site) would leave by another port than the WAN one
+function nmRouteWarn(){const w=$('#nmRoute'),j=nmLast;if(!j||!j.routes){w.hidden=true;return}
+ const r=document.querySelector('input[name=nmMode]:checked'),cur=j.pending||j.kept||{};
+ const iface=r&&r.value==='wan'?$('#nmIface').value:cur.mode==='wan'&&!nmTouched?cur.iface:'';
+ const bad=iface?Object.entries(j.routes).filter(([ip,dev])=>dev&&dev!==iface):[];
+ if(!bad.length){w.hidden=true;return}
+ const devs=[...new Set(bad.map(([,d])=>d))].join(', ');
+ w.hidden=false;w.style.color='var(--warn)';
+ w.textContent='Replies to '+bad.map(([ip])=>ip==='1.1.1.1'?'the internet':(j.peer_names[ip]||ip)).join(', ')+' leave by '+devs+', not by '+iface+'. Sites connecting to '+iface+' will time out. Usually '+devs+' has its own default gateway: in Settings > Network > '+devs+' > IPv4 tick "Use this connection only for resources on its network" (or nmcli con mod <name> ipv4.never-default yes), or turn that connection off.'}
 function peerText(j,ips){return ips.map(ip=>(j.peer_names[ip]?j.peer_names[ip]+' (':'')+ip+(j.peer_names[ip]?')':'')).join(', ')}
 async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');clearInterval(nmTick);
  try{const j=await api('/api/net');$('#nmPorts').textContent=j.base+' to '+(j.base+2);for(const x of document.querySelectorAll('.nmP'))x.textContent=j.base+' to '+(j.base+2);
   if(j.error){st.textContent='· '+j.error;st.style.color='var(--mut)';$('#nmCtl').hidden=true;P.hidden=true;n.textContent='';return}
-  $('#nmCtl').hidden=false;const cur=j.pending||j.kept,sel=$('#nmIface');
+  $('#nmCtl').hidden=false;nmLast=j;const cur=j.pending||j.kept,sel=$('#nmIface');
   if(!nmTouched){const guess=(j.ifaces.find(i=>j.self_wan&&i.addrs.includes(j.self_wan))||{}).name;
    sel.replaceChildren(...j.ifaces.map(i=>el('option',{value:i.name},i.name+' · '+(i.addrs.join(', ')||'no address')+(i.up?'':' · down')+(i.name===j.via_iface?' · this page is open through it':''))));
    sel.value=cur.iface||guess||(j.ifaces.find(i=>i.name!==j.via_iface)||{}).name||'';
    for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===(cur.mode==='lan'&&j.test?'test':cur.mode);nmIfaceShow()}
+  nmRouteWarn();
   const who=j.peers_wanted.length?peerText(j,j.peers_wanted):'';
   if(cur.mode==='wan'){st.style.color='var(--ok)';st.textContent='· WAN on '+cur.iface+': only '+(cur.peers.length?peerText(j,cur.peers):'nobody')+' can connect there'+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
   else if(cur.mode==='ports'){st.style.color='var(--ok)';st.textContent='· DNAT: TCP '+j.base+' to '+(j.base+2)+' only from '+(cur.peers.length?peerText(j,cur.peers):'nobody')+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
@@ -3678,8 +3710,8 @@ async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');cl
   else P.hidden=true}
  catch(e){st.textContent='· '+e.message}}
 function nmIfaceShow(){const r=document.querySelector('input[name=nmMode]:checked');$('#nmIface').hidden=!r||r.value!=='wan'}
-for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{nmTouched=true;nmIfaceShow()};
-$('#nmIface').onchange=()=>{nmTouched=true};
+for(const r of document.querySelectorAll('input[name=nmMode]'))r.onchange=()=>{nmTouched=true;nmIfaceShow();nmRouteWarn()};
+$('#nmIface').onchange=()=>{nmTouched=true;nmRouteWarn()};
 $('#nmApply').onclick=async()=>{const r=document.querySelector('input[name=nmMode]:checked');if(!r)return;
  const mode=r.value,iface=$('#nmIface').value,b=$('#nmApply');
  if(mode==='ports'&&!confirm('Switch to DNAT?\n\nOn every network port, TCP '+$('#nmPorts').textContent+' (SSH, bbcp, iperf3) then only lets in the other sites. Nothing else is blocked: this page, Cockpit and port 22 from the LAN keep working. A machine that is not a site yet needs the SSH password window to connect the first time.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;

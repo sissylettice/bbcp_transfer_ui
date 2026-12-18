@@ -139,6 +139,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 ## Network gotchas found in testing
 - Two ports on one subnet (1G LAN plus 10G direct) make Linux reply on the wrong port and transfers hang. Give the
   direct 10G link its own subnet (the user used 10.1.1.1 and 10.1.1.2, no gateway) and use those addresses as the destination.
+- A second port with its own default gateway on a WAN-mode machine (seen 2026-12-17 on ER-JET: someone turned its 1G
+  port on) sends replies out that port: the WAN address stops answering entirely (no ping either; looks like a
+  timeout). Fix: `ipv4.never-default yes` on that connection, or turn it off. The Network mode card warns
+  (`api_net` "routes": `ip route get` for 1.1.1.1 and each public peer; dev != WAN iface).
 - Ports between sites: TCP 5030-5032 (SSH via redirect, bbcp, iperf3); 22 still works on the LAN. Never forward 9090
   (Cockpit) or 8080 (page): the site switcher relays the page over SSH.
 - Public port 22 is acceptable only with key-only logins, `AllowUsers`, fail2ban, or (better) a source-IP restriction or VPN.
