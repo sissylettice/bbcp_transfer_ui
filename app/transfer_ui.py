@@ -417,7 +417,8 @@ def clean_sent_dir(name):
 def save_settings():
     try:
         with open(CFG.state + ".settings", "w") as f:
-            json.dump({"streams": CFG.streams, "jobs": CFG.jobs, "sent_dir": CFG.sent_dir}, f)
+            json.dump({"streams": CFG.streams, "jobs": CFG.jobs, "sent_dir": CFG.sent_dir,
+                       "net_test": CFG.net_test}, f)
     except OSError:
         log.warning("could not save settings to %s.settings", CFG.state)
 
@@ -1331,7 +1332,10 @@ def sync_own_nat():
     connect to it and it keeps tunnels to them instead. Sites only and WAN mean they can. Only this machine's
     own entry is set; the change syncs like any edit (and undoes a different value pushed by another site)."""
     st = read_json(NET_STATE_FILE, {}) if os.path.exists(NET_STATE_FILE) else {}
-    want = (st.get("kept") or {}).get("mode", "lan") == "lan"
+    mode = (st.get("kept") or {}).get("mode", "lan")
+    if mode == "lan" and getattr(CFG, "net_test", False):
+        mode = "test"                    # Test: LAN firewall-wise, but the others connect directly (bench)
+    want = mode == "lan"
     with SITES_LOCK:
         sites = load_sites()
         me = self_site(sites)
@@ -1340,7 +1344,7 @@ def sync_own_nat():
         me["nat"], me["t"] = want, now_ms()
         save_sites(sites)
     log.info("this site (%s) now %s incoming connections (%s mode)", me["name"], "takes no" if want else "takes",
-             (st.get("kept") or {}).get("mode", "lan").replace("ports", "Sites only").upper())
+             mode.replace("ports", "Sites only").upper())
 
 
 _ON_LINK = {}                   # address -> (directly reachable?, when checked)
@@ -1831,7 +1835,7 @@ def api_net(local_ip=""):
     names = {ip: x["alias"] or x["name"] for x in sites["sites"] for ip in (x["lan"], x["wan"]) if ip}
     return {**st, "ifaces": ifaces, "base": sites["base_port"], "peers_wanted": peers,
             "peer_names": {ip: names.get(ip, "") for ip in peers}, "not_ip": bad,
-            "self": me["name"] if me else None, "self_wan": me["wan"] if me else "",
+            "self": me["name"] if me else None, "self_wan": me["wan"] if me else "", "test": CFG.net_test,
             "via_iface": next((i["name"] for i in ifaces if local_ip in i["addrs"]), "")}
 
 
@@ -1844,6 +1848,22 @@ def api_net_set(body, local_ip=""):
     if action != "apply":
         raise ValueError("unknown action")
     mode, iface = body.get("mode"), str(body.get("iface") or "")
+    if mode in ("lan", "test"):
+        # Test is LAN as far as the firewall goes (the helper only knows LAN); it differs only in "no incoming
+        # connections" (off). Between LAN and Test nothing changes in the firewall, so no trial minute.
+        was = CFG.net_test
+        CFG.net_test = mode == "test"
+        save_settings()
+        if was != CFG.net_test:
+            log.warning("network mode: %s (others %s)", "TEST" if CFG.net_test else "LAN",
+                        "connect directly" if CFG.net_test else "reach this machine through its tunnels")
+        try:
+            st = net_helper(["status"])
+        except ValueError:
+            st = {}
+        if not st.get("pending") and (st.get("kept") or {}).get("mode", "lan") == "lan":
+            return api_net(local_ip)
+        mode = "lan"
     sites = load_sites()
     peers, _bad = wan_peers(sites)
     if mode == "wan":
@@ -3410,9 +3430,10 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
-    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. LAN also tells the other sites that they can't connect to this machine (no port forwards, no public IP), so it keeps a tunnel to them and they reach it through that. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
+    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. LAN also tells the other sites that they can't connect to this machine (no port forwards, no public IP), so it keeps a tunnel to them and they reach it through that. Test: no firewall, like LAN, but the other sites connect to it directly (for machines on the same network); switching between LAN and Test takes effect at once. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
+     <label style="font-size:14px" title="For machines on the same network (bench): no firewall, like LAN, but the other sites connect to this one directly instead of through a tunnel"><input type="radio" name="nmMode" value="test"> Test</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> Sites only (behind a router)</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
      <select id="nmIface" style="flex:1 1 220px" hidden></select>
@@ -3587,17 +3608,18 @@ async function loadNet(){const st=$('#nmState'),n=$('#nmNote'),P=$('#nmPend');cl
   if(!nmTouched){const guess=(j.ifaces.find(i=>j.self_wan&&i.addrs.includes(j.self_wan))||{}).name;
    sel.replaceChildren(...j.ifaces.map(i=>el('option',{value:i.name},i.name+' · '+(i.addrs.join(', ')||'no address')+(i.up?'':' · down')+(i.name===j.via_iface?' · this page is open through it':''))));
    sel.value=cur.iface||guess||(j.ifaces.find(i=>i.name!==j.via_iface)||{}).name||'';
-   for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===cur.mode;nmIfaceShow()}
+   for(const r of document.querySelectorAll('input[name=nmMode]'))r.checked=r.value===(cur.mode==='lan'&&j.test?'test':cur.mode);nmIfaceShow()}
   const who=j.peers_wanted.length?peerText(j,j.peers_wanted):'';
   if(cur.mode==='wan'){st.style.color='var(--ok)';st.textContent='· WAN on '+cur.iface+': only '+(cur.peers.length?peerText(j,cur.peers):'nobody')+' can connect there'+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
   else if(cur.mode==='ports'){st.style.color='var(--ok)';st.textContent='· Sites only: TCP '+j.base+' to '+(j.base+2)+' only from '+(cur.peers.length?peerText(j,cur.peers):'nobody')+(j.dropped?' · '+j.dropped+' packets dropped so far':'')}
+  else if(j.test){st.style.color='var(--mut)';st.textContent='· Test: no firewall; the other sites connect to this machine directly'+(j.live?'':' · port '+j.base+' is not set up yet (restart the page after installing the helper)')}
   else{st.style.color='var(--mut)';st.textContent='· LAN'+(j.live?'':' · port '+j.base+' is not set up yet (restart the page after installing the helper)')}
   put(n,cur.mode==='lan'?(who?'WAN and Sites only would let in: '+who+'.':'No other site has an address yet, so WAN and Sites only would let nobody in.'):null,
    j.not_ip.length?el('div',{style:'color:var(--warn)'},'Not IP addresses, so the firewall cannot let them in: '+j.not_ip.join(', ')+'. Use the public IP under Sites.'):null,
    !j.self?el('div',{style:'color:var(--warn)'},'This machine is not in the Sites list (by address or name), so its own WAN address may be counted as a peer.'):null);
   if(j.pending){const end=Date.now()+(j.until-j.now)*1000,to=j.kept.mode.toUpperCase();P.hidden=false;
    const tick=()=>{const left=Math.max(0,Math.round((end-Date.now())/1000));
-    $('#nmLeft').textContent='Trying '+(j.pending.mode==='wan'?'WAN on '+j.pending.iface:j.pending.mode==='ports'?'Sites only':'LAN')+'. If this page and the transfers still work, press Keep. Otherwise it goes back to '+to+' in '+left+' s.';
+    $('#nmLeft').textContent='Trying '+(j.pending.mode==='wan'?'WAN on '+j.pending.iface:j.pending.mode==='ports'?'Sites only':j.test?'Test':'LAN')+'. If this page and the transfers still work, press Keep. Otherwise it goes back to '+to+' in '+left+' s.';
     if(left<=0){clearInterval(nmTick);setTimeout(loadNet,2500)}};tick();nmTick=setInterval(tick,1000)}
   else P.hidden=true}
  catch(e){st.textContent='· '+e.message}}
@@ -3608,7 +3630,7 @@ $('#nmApply').onclick=async()=>{const r=document.querySelector('input[name=nmMod
  const mode=r.value,iface=$('#nmIface').value,b=$('#nmApply');
  if(mode==='ports'&&!confirm('Switch to Sites only?\n\nOn every network port, TCP '+$('#nmPorts').textContent+' (SSH, bbcp, iperf3) then only lets in the other sites. Nothing else is blocked: this page, Cockpit and port 22 from the LAN keep working. A machine that is not a site yet needs the SSH password window to connect the first time.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;
  if(mode==='wan'&&!confirm('Switch to WAN mode on '+iface+'?\n\nOn that port only the other sites can connect, on TCP '+$('#nmPorts').textContent+'. This page, Cockpit and everything else there will be blocked. Other ports (LAN) are not affected.\n\nYou then have 1 minute to press Keep; otherwise it goes back by itself.'))return;
- b.disabled=true;try{await api('/api/net',{action:'apply',mode,iface});nmTouched=false;toast({wan:'WAN mode on',ports:'Sites only on',lan:'LAN mode'}[mode]+': press Keep within a minute')}catch(e){toast(e.message)}b.disabled=false;loadNet()};
+ b.disabled=true;try{const j=await api('/api/net',{action:'apply',mode,iface});nmTouched=false;toast({wan:'WAN mode on',ports:'Sites only on',lan:'LAN mode',test:'Test mode'}[mode]+(j.pending?': press Keep within a minute':''))}catch(e){toast(e.message)}b.disabled=false;loadNet()};
 $('#nmKeep').onclick=async()=>{try{await api('/api/net',{action:'keep'});toast('Kept')}catch(e){toast(e.message)}loadNet()};
 $('#nmBack').onclick=async()=>{try{await api('/api/net',{action:'revert'});toast('Gone back')}catch(e){toast(e.message)}nmTouched=false;loadNet()};
 $('#pwBtn').onclick=()=>{const f=$('#pwForm');f.hidden=!f.hidden;if(!f.hidden)$('#pwCur').focus()};
@@ -3936,11 +3958,13 @@ def main():
     CFG.roots = [r for r in (x.strip() for x in args.roots.split(",")) if r]
     CFG.streams, CFG.jobs, CFG.window = args.streams, args.jobs, args.window
     CFG.sent_dir = ""                     # "move sent files to" folder; "" = don't move
+    CFG.net_test = False                  # network mode Test: LAN (no firewall) but the others connect directly
     try:  # settings saved from the page win over the command line
         with open(args.state + ".settings") as f:
             saved = json.load(f)
         CFG.streams = max(1, min(64, int(saved.get("streams", CFG.streams))))
         CFG.jobs = max(1, min(8, int(saved.get("jobs", CFG.jobs))))
+        CFG.net_test = bool(saved.get("net_test"))
         try:   # (settings from the checkbox version: unticked meant "don't move")
             CFG.sent_dir = clean_sent_dir(saved.get("sent_dir", "") if saved.get("move_source", True) else "")
         except ValueError:

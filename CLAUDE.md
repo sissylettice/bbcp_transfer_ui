@@ -86,7 +86,9 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   for those ports only; `live_mode` from that comment. `wan_mode()` (prefer WAN addresses) stays mode == "wan".
   Site `nat` ("No incoming connections", user asked 2026-12-16: sender behind a firewall without forwarding;
   automatic since 2026-12-17, user's choice: `sync_own_nat` in `net_watch` sets this machine's own entry to
-  kept mode == "lan" (no wan.json = lan), pending tests ignored; `api_sites_save` keeps stored nat, no checkbox):
+  kept mode == "lan" (no wan.json = lan), pending tests ignored; `api_sites_save` keeps stored nat, no checkbox.
+  Network mode "test" (bench, same LAN) is page-only: helper sees lan, `CFG.net_test` in `<state>.settings` makes
+  nat False; lan<->test needs no helper call/trial, from wan/ports it applies lan with the usual trial):
   `rtunnel_loop` on that site keeps `ssh -R 127.0.0.1:<tunnel_port(name)>:127.0.0.1:22 <other>` (port = 20000 +
   crc32(lower name) % 20000) running `RTUN_SH` (notes its sshd session $PPID in `~/.config/transfer-ui/rtun/`;
   on "forwarding failed" `STALE_TUNNEL_SH` kills that stale session: `ss -p` can't see it). Others' ssh config maps

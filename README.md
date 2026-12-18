@@ -86,7 +86,9 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   that both take no incoming connections can't send to each other: they sync through the open sites, aren't
   offered as Receivers to each other, and the site switcher reaches the other one through an open site (adding
   this machine's key there the first time, through that open site). The Sites list shows each tunnel's state. Two sites
-  on the same LAN, both in LAN mode, therefore can't send to each other; put one of them in Sites only or WAN mode.
+  on the same LAN, both in LAN mode, therefore can't send to each other: put them in **Test** mode (Network
+  mode card), which is LAN without a firewall but lets the others connect directly. Switching between LAN and Test
+  takes effect at once (the firewall doesn't change); from WAN or Sites only it is tried for 1 minute like any change.
 - **Network mode (LAN/WAN):** for a machine whose network port has the public address itself (no NAT router). WAN mode
   on that port drops everything except TCP 5030-5032 from the other sites' addresses, replies to this machine's own
   connections, and ping/path-MTU ICMP. Other ports are not filtered.
