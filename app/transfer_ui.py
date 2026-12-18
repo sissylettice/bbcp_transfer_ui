@@ -957,9 +957,12 @@ BAD_FS = {"swap", "LVM2_member", "crypto_LUKS", "linux_raid_member", "zfs_member
           "ddf_raid_member", "isw_raid_member"}
 
 
+EFI_PART = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"}     # GPT and MBR type of an EFI System partition
+
+
 def list_devices():
     """Removable / USB partitions, mounted or not, from lsblk."""
-    cols = "NAME,PATH,LABEL,SIZE,FSTYPE,MOUNTPOINTS,TRAN,HOTPLUG,TYPE,MODEL"
+    cols = "NAME,PATH,LABEL,SIZE,FSTYPE,MOUNTPOINTS,TRAN,HOTPLUG,TYPE,MODEL,PARTTYPE"
     data = None
     for c in (cols, cols.replace("MOUNTPOINTS", "MOUNTPOINT")):
         try:
@@ -983,6 +986,8 @@ def list_devices():
                 and node.get("type") in ("part", "disk"):
             mps = node.get("mountpoints") or [node.get("mountpoint")]
             mps = [m for m in mps if m]
+            if (node.get("parttype") or "").lower() in EFI_PART and not mps:
+                return          # the small EFI System partition macOS (and others) add in front: not for files
             out.append({"dev": node["path"], "label": node.get("label") or node.get("model") or node["name"],
                         "size": int(node.get("size") or 0), "fstype": fst,
                         "mountpoint": os.path.realpath(mps[0]) if mps else "",
