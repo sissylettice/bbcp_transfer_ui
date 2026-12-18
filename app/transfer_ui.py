@@ -3450,12 +3450,6 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
-    <small style="color:var(--mut);display:block;line-height:1.5">Pick how this machine is connected to the internet:<br>
-     <b>Test</b>: machines on the same network (bench). No firewall; the other sites connect directly.<br>
-     <b>LAN</b>: no port forwards and no public IP. No firewall; this machine keeps a tunnel to the other sites and they reach it through that.<br>
-     <b>DNAT</b>: a router forwards TCP <span id="nmPorts">5030 to 5032</span> to this machine. Those ports let in only the other sites; nothing else is blocked.<br>
-     <b>WAN</b>: the public address is on one of this machine's network ports. On that port only the other sites get in, on TCP <span class="nmP">5030 to 5032</span>; everything else there is blocked, including this page and Cockpit.<br>
-     A change to DNAT or WAN, or away from them, is tried for 1 minute and goes back by itself unless you press Keep.</small>
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
      <label style="font-size:14px" title="For machines on the same network (bench): no firewall, like LAN, but the other sites connect to this one directly instead of through a tunnel"><input type="radio" name="nmMode" value="test"> Test</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
@@ -3468,6 +3462,12 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <b id="nmLeft"></b><button id="nmKeep" class="pri">Keep</button><button id="nmBack">Go back now</button>
     </div>
     <div id="nmNote" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
+    <small style="color:var(--mut);display:block;line-height:1.5;margin-top:8px">Pick how this machine is connected to the internet:<br>
+     <b>Test</b>: machines on the same network (bench). No firewall; the other sites connect directly.<br>
+     <b>LAN</b>: no port forwards and no public IP. No firewall; this machine keeps a tunnel to the other sites and they reach it through that.<br>
+     <b>DNAT</b>: a router forwards TCP <span id="nmPorts">5030 to 5032</span> to this machine. Those ports let in only the other sites; nothing else is blocked.<br>
+     <b>WAN</b>: the public address is on one of this machine's network ports. On that port only the other sites get in, on TCP <span class="nmP">5030 to 5032</span>; everything else there is blocked, including this page and Cockpit.<br>
+     A change to DNAT or WAN, or away from them, is tried for 1 minute and goes back by itself unless you press Keep.</small>
    </div>
    <div class="row" style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <span class="nm" style="white-space:normal"><b>Page password</b><br>
