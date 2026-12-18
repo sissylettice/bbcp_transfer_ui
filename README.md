@@ -38,7 +38,7 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
 
 - **Top bar:** site switcher, Receiver status, *Destination ▾* and *Setup*. Click the Receiver status to pick one of the
   last 10 receivers (and folders) that worked.
-- **Connection ▾:** receiver details, transfer settings (streams per file, files at once) and speed tests (link,
+- **Destination ▾:** receiver details, transfer settings (streams per file, files at once) and speed tests (link,
   iperf3, source-drive read, receiver write). It lists the network shares mounted on the receiver as one-click folders.
 - **Files already on the receiver** are held until you choose. The transfers list shows them as *already there*, with
   the receiver's size and date, and offers *Skip*, *Replace* or *Keep both* (saves the new copy as `name (2).ext`).
