@@ -70,14 +70,14 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   - Sites add themselves after a successful Connect, each with the address the other side saw (private = LAN,
     public = WAN). A key added with plain `ssh-copy-id` also adds a site, named from the key's comment. Existing
     entries are only filled in, never overwritten.
-- **Network mode Sites only:** for a machine behind a router (pfSense etc.) that forwards TCP 5030-5032 to it.
+- **Network mode DNAT:** for a machine behind a router (pfSense etc.) that forwards TCP 5030-5032 to it.
   On every network port, those three ports (and SSH arriving through 5030) let in only the other sites' LAN and WAN
   addresses, and the list follows *Sites*. Nothing else is filtered: the page, Cockpit and port 22 from the LAN keep
   working. The router must keep the original source address on the forward (pfSense port forwards do). Like WAN
   mode, it is tried for 1 minute until *Keep*, and the SSH password window opens 5030 to anyone for new sites.
 - **No incoming connections:** set automatically from each site's network mode. A site in LAN mode is taken to
-  have no port forwards and no public IP (a site that has either belongs in Sites only or WAN mode, to protect
-  it); Sites only and WAN mean the others can connect to it. Each site sets this on its own entry (shown in the
+  have no port forwards and no public IP (a site that has either belongs in DNAT or WAN mode, to protect
+  it); DNAT and WAN mean the others can connect to it. Each site sets this on its own entry (shown in the
   Sites list as "no incoming connections (LAN mode)"). Such a site then keeps an SSH tunnel open to every other site, and the others
   reach it through that tunnel: site switcher, sync, and sending to it. When another site sends to it, the page
   starts bbcp on the receiving site, which fetches the file itself (`bbcp -z`), so the data connection goes out from
@@ -88,7 +88,7 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   this machine's key there the first time, through that open site). The Sites list shows each tunnel's state. Two sites
   on the same LAN, both in LAN mode, therefore can't send to each other: put them in **Test** mode (Network
   mode card), which is LAN without a firewall but lets the others connect directly. Switching between LAN and Test
-  takes effect at once (the firewall doesn't change); from WAN or Sites only it is tried for 1 minute like any change.
+  takes effect at once (the firewall doesn't change); from WAN or DNAT it is tried for 1 minute like any change.
 - **Network mode (LAN/WAN):** for a machine whose network port has the public address itself (no NAT router). WAN mode
   on that port drops everything except TCP 5030-5032 from the other sites' addresses, replies to this machine's own
   connections, and ping/path-MTU ICMP. Other ports are not filtered.
