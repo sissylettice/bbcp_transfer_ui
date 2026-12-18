@@ -3310,6 +3310,7 @@ input[type=checkbox]{width:18px;height:18px}
 .it{padding:12px;border-bottom:1px solid var(--line)}.it:last-child{border-bottom:0}
 .it .top{display:flex;gap:10px;align-items:center}.it .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+#dirArrow{color:var(--acc);font-size:20px;line-height:1;margin:0 -2px}#siteSel[hidden]+#dirArrow{display:none}
 #topbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 .tb{font:inherit;font-size:13px;height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tb:hover{border-color:var(--acc)}.tb.on{background:var(--acc);border-color:var(--acc);color:#fff}
@@ -3354,6 +3355,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 <div id="viaBanner" class="via" hidden></div>
 <div id="topbar">
  <select id="siteSel" class="tb" title="Operate another site's page from here" hidden></select>
+ <span id="dirArrow" title="sends to">➜</span>
  <div class="rwrap"><button id="nyc" class="tb" title="Recent receivers">Receiver: checking…</button><div id="rmenu" class="menu" hidden></div></div>
  <button id="dbtn" class="tb" title="Receiver, transfer settings and speed tests">Destination ▾</button>
  <span style="flex:1"></span>
