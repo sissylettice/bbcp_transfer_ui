@@ -2378,7 +2378,7 @@ def api_authkeys():
     return {"keys": keys, "user": os.environ.get("USER", ""), "file": AUTH_KEYS}
 
 
-def api_authkeys_remove(body):
+def api_authkeys_remove(body, relayed=False):
     fp = str(body.get("fp", ""))
     lines = read_auth_keys()
     keep = [ln for ln in lines if key_fp(ln) != fp]
@@ -2389,10 +2389,15 @@ def api_authkeys_remove(body):
             pw = api_ssh().get("passwords")
         except ValueError:
             pw = None
-        if pw is not True:
+        if pw is not True and relayed:
+            # The site switcher reaches this page over SSH: without a key it would cut itself off, and in
+            # WAN mode port 8080 is closed too, so only someone at the keyboard could get back in.
+            raise ValueError("this is the last key and SSH password logins are off, and this page is open "
+                             "through the site switcher, which needs SSH: removing it would cut you off. Open "
+                             "this machine's page directly (its LAN address, port 8080) to remove it.")
+        if pw is not True and not body.get("last"):
             raise ValueError("this is the last key and SSH password logins are off (or unknown), so nobody "
-                             "could log in to this machine over SSH any more. Add another key first, or turn "
-                             "password logins on.")
+                             "could log in to this machine over SSH any more. Confirm to remove it anyway.")
     with LOCK:
         shutil.copy2(AUTH_KEYS, AUTH_KEYS + ".bak")          # one step back, by hand if needed
         tmp = AUTH_KEYS + ".tmp"
@@ -3129,6 +3134,12 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.connection.getsockname()[0]
         return ip[7:] if ip.startswith("::ffff:") else ip
 
+    def _relayed(self):
+        """True when another site relays this page here (site switcher: over SSH)."""
+        tok = self.headers.get("X-Peer-Token", "")
+        return bool(tok) and self.client_address[0] in ("127.0.0.1", "::1") and \
+            hmac.compare_digest(tok, CFG.peer_token)
+
     def _authed(self):
         tok = self.headers.get("X-Peer-Token", "")
         if tok and self.client_address[0] in ("127.0.0.1", "::1"):
@@ -3259,7 +3270,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/uipass":
                 return self._send(200, api_uipass(body))
             if path == "/api/authkeys_remove":
-                return self._send(200, api_authkeys_remove(body))
+                return self._send(200, api_authkeys_remove(body, self._relayed()))
             if path == "/api/copy_key":
                 return self._send(200, api_copy_key(body))
             if path == "/api/dest":
@@ -3618,8 +3629,8 @@ async function loadKeys(){const L=$('#akList');
    el('span',{class:'nm',style:'white-space:normal'},'🔑 '+(k.label||'(no label)'),el('br'),
     el('small',{style:'color:var(--mut)'},k.type.replace('ssh-','').toUpperCase()+' '+k.fp.slice(0,19)+'…'+(k.restricted?' · restricted':'')+' · '+
      (k.last?'last login '+new Date(k.last*1000).toLocaleString()+' from '+k.from:'no login in the last 90 days'))),
-   el('button',{onclick:async()=>{if(!confirm('Remove the key "'+(k.label||k.fp)+'"?\n\nThat machine can no longer log in here over SSH, so it can\'t send files to this machine until its key is added again. A copy of the old list is kept in '+j.file+'.bak.'))return;
-    try{await api('/api/authkeys_remove',{fp:k.fp});toast('Key removed')}catch(e){toast(e.message)}loadKeys()}},'Remove'))))}
+   el('button',{onclick:async()=>{const last=j.keys.length===1;if(!confirm('Remove the key "'+(k.label||k.fp)+'"?\n\nThat machine can no longer log in here over SSH, so it can\'t send files to this machine until its key is added again. A copy of the old list is kept in '+j.file+'.bak.'+(last?'\n\nThis is the LAST key. Unless SSH password logins are on, nobody will be able to log in to this machine over SSH (other sites, the site switcher, remote admin) until a key is added again or password logins are turned on from this page (Setup > SSH password logins).':'')))return;
+    try{await api('/api/authkeys_remove',{fp:k.fp,last});toast('Key removed')}catch(e){toast(e.message)}loadKeys()}},'Remove'))))}
  catch(e){L.replaceChildren(el('div',{class:'empty'},'Error: '+e.message))}}
 // ---- sites: switcher (from the machine you opened, so the list is the same on every relayed page), editor
 let sitesData=null;

@@ -173,7 +173,7 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   because sshd takes the first value and the Include is at the top; checked with `sshd -t`, rolled back on failure;
   "off" refused when the user has no authorized key). Setup also lists `~/.ssh/authorized_keys` (no root needed: the
   page user owns it) with SHA256 fingerprints and last login from `journalctl -u ssh` (user is in adm), and removes
-  keys by fingerprint (backup `.bak`, atomic replace; last key refused unless password logins are known to be on).
+  keys by fingerprint (backup `.bak`, atomic replace; last key: extra confirm (`last`) when password logins are not known to be on, refused when the page is relayed by the site switcher, `_relayed`, since that runs over SSH).
 - Optional: two-way/multi-sender section in the setup doc; multi-destination dropdown; per-sender landing folders
   when several senders write to one receiver; `watch_and_send.py` (old folder watcher) is superseded and not in the repo.
 - GitHub: repo `sissylettice/bbcp_transfer_ui`; no license file yet.
