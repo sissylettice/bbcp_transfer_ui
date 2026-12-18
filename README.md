@@ -63,6 +63,9 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   the hostname) is the fixed ID; the alias, up to 40 characters, is what the page shows, including the browser tab
   title. Each site gets a one-click Receiver button, and the *Site* dropdown opens another site's page through this
   one over SSH, so port 8080 stays closed.
+  On this machine's own entry (Edit, or a new entry named after its hostname) LAN and WAN are dropdowns of its
+  addresses: LAN = private IPv4 on each network port, WAN = the detected public IP plus any public IPv4 on a port;
+  *Custom…* to type one. Other sites' entries are typed.
   A site's LAN address is used only from a machine on that same network (no gateway in between); otherwise
   its WAN address.
   - The list syncs between machines by itself (a few seconds after a change and every 2 minutes; *Sync* does it at

@@ -1589,6 +1589,25 @@ def find_site(name):
     return x, sites
 
 
+def my_site_addrs():
+    """Addresses offered in the Sites editor for this machine's own entry: LAN = private IPv4 on each network
+    port; WAN = the detected public IP (the router's, behind NAT) plus any public IPv4 on a port itself."""
+    lan, wan = [], []
+    for i in list_ifaces():
+        for a in i["addrs"]:
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                continue
+            if ip.version != 4 or ip.is_loopback or ip.is_link_local:
+                continue
+            (lan if ip.is_private else wan).append({"ip": a, "label": i["name"] + ("" if i["up"] else " · down")})
+    pub = public_ip()
+    if pub:
+        wan = [{"ip": pub, "label": "detected public IP"}] + [x for x in wan if x["ip"] != pub]
+    return {"lan": lan, "wan": wan}
+
+
 def api_sites():
     sites = load_sites()
     me = self_site(sites)
@@ -1599,6 +1618,7 @@ def api_sites():
                     "tunnel": tunnel_note(x, sites, me), "via_tunnel": via_tunnel(x, sites),
                     "direct": direct(x, sites)})
     return {**sites, "sites": out, "self": me["name"] if me else None, "mode": net_current()["mode"],
+            "my_addrs": my_site_addrs(),
             "sync": SYNC["last"],
             "hostname": socket.gethostname()}
 
@@ -3418,8 +3438,8 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <input id="stName" type="text" placeholder="name (hostname)" style="flex:1 1 120px">
      <input id="stAlias" type="text" placeholder="alias, e.g. Chicago edit bay" maxlength="40" style="flex:1 1 150px">
      <input id="stUser" type="text" placeholder="user (ustv)" style="flex:0 1 90px">
-     <input id="stLan" type="text" placeholder="LAN address" style="flex:1 1 130px">
-     <input id="stWan" type="text" placeholder="WAN (public) address" style="flex:1 1 150px">
+     <select id="stLanSel" hidden style="flex:1 1 130px" title="This machine's addresses"></select><input id="stLan" type="text" placeholder="LAN address" style="flex:1 1 130px">
+     <select id="stWanSel" hidden style="flex:1 1 150px" title="This machine's public address"></select><input id="stWan" type="text" placeholder="WAN (public) address" style="flex:1 1 150px">
      <button id="stAdd">Add site</button><button id="stCancel" hidden>Cancel</button>
     </div>
     <div class="tools" style="margin:8px 0 0;flex-wrap:wrap;align-items:center">
@@ -3582,9 +3602,19 @@ function renderSites(){const j=sitesData,L=$('#sitesList');
 async function saveSites(list,base){try{sitesData=await api('/api/sites_save',{base_port:base||sitesData.base_port,sites:list.map(({name,alias,user,lan,wan,nat})=>({name,alias:alias||'',user,lan,wan,nat:!!nat}))});renderSites();loadSwitcher();loadDestSites();$('#stNote').textContent='Saved. Sending it to the other sites in a few seconds…';setTimeout(loadSites,9000);return true}catch(e){$('#stNote').textContent=e.message;return false}}
 let stEditing=null;
 const stFields=['stName','stAlias','stUser','stLan','stWan'];
-function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;
+// This machine's own entry: LAN/WAN are picked from its addresses (or Custom… to type one)
+function stAddrPick(own){const A=(sitesData&&sitesData.my_addrs)||{lan:[],wan:[]};
+ for(const [k,kind] of [['Lan','lan'],['Wan','wan']]){const sel=$('#st'+k+'Sel'),inp=$('#st'+k),list=A[kind]||[];
+  if(!own){sel.hidden=true;inp.hidden=false;continue}
+  sel.replaceChildren(el('option',{value:''},kind==='lan'?'LAN address: none':'WAN address: none'),
+   ...list.map(a=>el('option',{value:a.ip},a.ip+' · '+a.label)),el('option',{value:'*'},'Custom…'));
+  const v=inp.value.trim();sel.value=!v?'':list.some(a=>a.ip===v)?v:'*';
+  sel.hidden=false;inp.hidden=sel.value!=='*';
+  sel.onchange=()=>{if(sel.value==='*'){inp.hidden=false;inp.focus()}else{inp.value=sel.value;inp.hidden=true}}}}
+$('#stName').oninput=()=>{if(!stEditing)stAddrPick($('#stName').value.trim().toLowerCase()===String(sitesData.hostname||'').toLowerCase())};
+function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;stAddrPick(!!x.self);
  $('#stAdd').textContent='Save site';$('#stAdd').className='pri';$('#stCancel').hidden=false;$('#stAlias').focus();$('#stNote').textContent='Editing '+label(x)+'. The name stays '+x.name+' (it is the site\'s ID).'}
-function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
+function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';stAddrPick(false);$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
 $('#stCancel').onclick=()=>{stReset();$('#stNote').textContent=''};
 $('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim()};
  if(!x.name){$('#stName').focus();return}
