@@ -673,7 +673,15 @@ REMOTE_MOUNTS_SH = r"""findmnt -rn -o TARGET,SOURCE,FSTYPE | while read -r t s f
  case "$f" in NETTYPES) ;; autofs|tmpfs|squashfs|proc|sysfs|fuse.gvfsd-fuse|fuse.portal) continue;;
   *) case "$t" in /media/*|/run/media/*|/mnt/*) ;; *) continue;; esac;; esac
  r=$(timeout -s KILL 3 sh -c 'a=$(stat -f -c "%a %S" "$1") || exit 1; [ -w "$1" ] && w=w || w=r; echo "$a $w"' _ "$(printf '%b' "$t")" 2>/dev/null) && set -- $r && [ $# = 3 ] && echo "$t $s $f $(($1*$2)) $3" || echo "$t $s $f dead -"
-done; echo ---; ls -1d /run/user/*/gvfs/*/ 2>/dev/null; true""".replace("NETTYPES", NET_TYPES_SH)
+done; echo ---; ls -1d /run/user/*/gvfs/*/ 2>/dev/null; echo ===
+d=$(systemctl show -P WorkingDirectory transfer-ui 2>/dev/null); [ -n "$d" ] || d=/opt/transfer
+timeout -s KILL 5 python3 -c "import json,os,sys
+for p in json.load(open(sys.argv[1]))[:20]:
+    try:
+        s=os.statvfs(p); print(json.dumps([p, s.f_bavail*s.f_frsize, os.access(p, os.W_OK)]))
+    except Exception: pass" "$d/transfer_ui_state.json.folders" 2>/dev/null; true""".replace("NETTYPES", NET_TYPES_SH)
+# After "===": the receiver's own Local folders (added on its page). They are plain local paths (never on a
+# mount, see clean_local_folder), so statvfs there can't hang; still under a time limit.
 
 
 def remote_shares(host):
@@ -687,7 +695,16 @@ def remote_shares(host):
         raise ValueError("timed out connecting to " + host)
     if r.returncode != 0:
         raise ValueError((r.stderr.strip() or "cannot reach receiver")[-300:])
-    mounts, _, gv = r.stdout.partition("---")
+    mounts, _, rest = r.stdout.partition("---")
+    gv, _, fl = rest.partition("===")
+    folders = []
+    for ln in fl.splitlines():
+        try:
+            p, free, w = json.loads(ln)
+            folders.append({"path": str(p), "source": "local folder", "fstype": "local", "free": int(free),
+                            "dead": False, "writable": bool(w)})
+        except (ValueError, TypeError):
+            continue
     shares, drives = [], []
     for line in mounts.splitlines():
         p = line.split()
@@ -702,7 +719,7 @@ def remote_shares(host):
              "writable": p[4] == "w"}
         (shares if p[2] in NET_TYPES_SH.split("|") else drives).append(m)
     gvfs = [ln.rstrip("/") for ln in gv.splitlines() if ln.strip()]
-    return {"host": host, "shares": shares, "drives": drives, "gvfs": gvfs}
+    return {"host": host, "shares": shares, "drives": drives, "folders": folders, "gvfs": gvfs}
 
 
 # --------------------------------------------- this machine's addresses, SSH key setup
@@ -3346,7 +3363,9 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 <main>
  <div id="left">
 <div id="destwrap">  <div id="destbox" class="card" style="padding:12px 16px;margin-bottom:12px" hidden>
- <b>Receiver</b>
+ <b>Destination</b>
+ <div id="dsites" style="margin:8px 0 0"></div>
+ <div id="dshares" style="margin:8px 0 4px"></div>
  <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
   <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
   <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
@@ -3357,9 +3376,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
   <input id="dpass" type="password" autocomplete="off" placeholder="receiver's password" style="flex:1 1 200px">
   <button id="dkeyGo" class="pri">Copy key and connect</button>
  </div>
- <div id="dshares" style="margin:8px 0 4px"></div>
  <small id="dnote" style="color:var(--mut)">Receiver is user@ip; the folder is a full path on the receiver. It is created if missing and tested for writing before it is saved. Can't change while files are queued or sending.</small>
- <div id="dsites" style="margin:8px 0 0"></div>
  <div id="dme" style="font-size:13px;color:var(--mut);margin-top:6px"></div>
  <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
  <b>Transfer settings</b>
@@ -3841,6 +3858,8 @@ function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();retu
   f.shares.length?el('div',{},mk(f.shares,'🗄')):null,
   drives.length?lbl('Drives mounted on '+f.host+':'):null,
   drives.length?el('div',{},mk(drives,'💽')):null,
+  (f.folders||[]).length?lbl('Local folders on '+f.host+':'):null,
+  (f.folders||[]).length?el('div',{},mk(f.folders,'📁')):null,
   f.gvfs.length?el('div',{class:'note'},'Opened in the Files app on '+f.host+', which bbcp cannot write to: '+f.gvfs.map(p=>p.split('/').pop()).join(', ')+'. Mount it from that machine\'s page instead.'):null)}
 let findSeq=0;
 async function findShares(){const id=++findSeq;try{const f=await api('/api/remote_shares?host='+encodeURIComponent($('#dhost').value.trim()));if(id===findSeq)showShares(f)}catch(e){if(id===findSeq)$('#dshares').replaceChildren()}}
