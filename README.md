@@ -22,13 +22,13 @@ works with it. Log out and back in once so the drive-mount group applies. The in
 
 ## First connection
 
-1. Open `http://<machine-ip>:8080` and click **Connection ▾** in the top bar.
+1. Open `http://<machine-ip>:8080` and click **Destination ▾** in the top bar.
 2. Enter the receiver as `user@ip` and its folder (default `/srv/incoming`), then press **Connect**.
 3. If the receiver doesn't accept this machine's SSH key yet, the page asks for the receiver's password once and
    copies the key itself. The password is not saved. The receiver must allow password logins at that moment
    (on the receiver: *Setup* > *SSH password logins* > *Turn on for 1 minute*).
 
-The Connection box also shows this machine's LAN and public addresses, so you know what to type on the other side.
+The Destination box also shows this machine's LAN and public addresses, so you know what to type on the other side.
 After the first Connect, both machines add each other to *Sites* and exchange keys, so the other machine can send back
 without its own password step.
 
@@ -36,7 +36,7 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
 
 ## Using the page
 
-- **Top bar:** site switcher, Receiver status, *Connection ▾* and *Setup*. Click the Receiver status to pick one of the
+- **Top bar:** site switcher, Receiver status, *Destination ▾* and *Setup*. Click the Receiver status to pick one of the
   last 10 receivers (and folders) that worked.
 - **Connection ▾:** receiver details, transfer settings (streams per file, files at once) and speed tests (link,
   iperf3, source-drive read, receiver write). It lists the network shares mounted on the receiver as one-click folders.

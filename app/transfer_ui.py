@@ -3338,7 +3338,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
 <div id="topbar">
  <select id="siteSel" class="tb" title="Operate another site's page from here" hidden></select>
  <div class="rwrap"><button id="nyc" class="tb" title="Recent receivers">Receiver: checking…</button><div id="rmenu" class="menu" hidden></div></div>
- <button id="dbtn" class="tb" title="Receiver, transfer settings and speed tests">Connection ▾</button>
+ <button id="dbtn" class="tb" title="Receiver, transfer settings and speed tests">Destination ▾</button>
  <span style="flex:1"></span>
  <button id="setupBtn" class="tb" title="SSH, sites, network mode, updates, restart">Setup</button>
 </div>

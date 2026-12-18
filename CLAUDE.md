@@ -17,7 +17,7 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   The Receiver box lists the receiving machine's mounted CIFS/NFS shares (`findmnt` over SSH) as one-click folders
   and flags Files-app (gvfs) shares as unusable.
   A full-width `#topbar` (all widths) holds the site switcher, the Receiver status (click: menu of the last 10
-  receivers that Connected, `<state>.recent`, picking one runs api_dest), a "Connection ▾" button (details box
+  receivers that Connected, `<state>.recent`, picking one runs api_dest), a "Destination ▾" button (details box
   `#destwrap` at the top of the left column, so only the file browser moves down: receiver, transfer settings,
   speed tests) and Setup (wide screens only; narrow ones use the header tab). Wide screens (>=1200px)
   split it: files left, transfers right, no header. Always dark theme.
