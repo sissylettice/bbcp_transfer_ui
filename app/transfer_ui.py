@@ -3434,7 +3434,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
      <label style="font-size:14px" title="For machines on the same network (bench): no firewall, like LAN, but the other sites connect to this one directly instead of through a tunnel"><input type="radio" name="nmMode" value="test"> Test</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
-     <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> DNAT (behind a router)</label>
+     <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> DNAT (port forward)</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="wan"> WAN, public address on</label>
      <select id="nmIface" style="flex:1 1 220px" hidden></select>
      <button id="nmApply" class="pri">Apply</button>
