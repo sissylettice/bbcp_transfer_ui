@@ -3369,7 +3369,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
  <div class="tools" style="margin:8px 0 0;flex-wrap:wrap">
   <input id="dhost" type="text" placeholder="user@192.168.1.20" style="flex:1 1 200px">
   <input id="dfolder" type="text" placeholder="/mnt/nas/incoming" style="flex:2 1 260px">
-  <button id="dsave" class="pri" title="Log in to the receiver, check the folder can be written, and save it">Connect</button><button id="dclose">Close</button>
+  <button id="dsave" class="pri" title="Log in to the receiver, check the folder can be written, and save it">Connect</button>
  </div>
  <div id="dkey" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
   <span id="dkeyNote" style="flex:1 1 100%;font-size:13px"></span>
@@ -3864,7 +3864,6 @@ function showShares(f){const box=$('#dshares');if(!f){box.replaceChildren();retu
 let findSeq=0;
 async function findShares(){const id=++findSeq;try{const f=await api('/api/remote_shares?host='+encodeURIComponent($('#dhost').value.trim()));if(id===findSeq)showShares(f)}catch(e){if(id===findSeq)$('#dshares').replaceChildren()}}
 $('#dhost').onchange=()=>{if($('#dhost').value.trim())findShares()};
-$('#dclose').onclick=()=>openDest(false);
 $('#dsave').onclick=async()=>{const b=$('#dsave');b.disabled=true;$('#dnote').textContent='Connecting…';$('#dkey').hidden=true;++findSeq;try{const j=await api('/api/dest',{host:$('#dhost').value,folder:$('#dfolder').value});++findSeq;$('#dhost').value=j.host;$('#dfolder').value=j.folder;$('#dnote').textContent='Connected and saved: '+j.dest;toast('Destination set');if(j.found)showShares(j.found);else findShares();poll()}catch(e){$('#dnote').textContent='Not saved: '+e.message;
   if(!keyTried&&/Permission denied \(|Host key verification failed/.test(e.message))keySetup()}b.disabled=false;keyTried=false};
 let keyTried=false;   // a save right after copying the key must not start the key setup again (no loops)

@@ -15,7 +15,7 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   via SSH_ASKPASS + SSH_ASKPASS_REQUIRE=force, password only in the env, never argv/logs; appends the key, fixes
   modes). It also shows this machine's LAN IPs and public IP (Cloudflare `1.1.1.1/cdn-cgi/trace`, cached 10 min).
   The Destination box (top to bottom: Sites buttons, receiver's network shares, drives, Local folders, then the
-  user@host / folder inputs with Connect and Close) lists the receiving machine's mounted CIFS/NFS shares (`findmnt`
+  user@host / folder inputs with Connect) lists the receiving machine's mounted CIFS/NFS shares (`findmnt`
   over SSH), drives and its page's Local folders (`<WorkingDirectory>/transfer_ui_state.json.folders`, statvfs via
   python3 there) as one-click folders, and flags Files-app (gvfs) shares as unusable.
   A full-width `#topbar` (all widths) holds the site switcher, the Receiver status (click: menu of the last 10
