@@ -75,16 +75,18 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   addresses, and the list follows *Sites*. Nothing else is filtered: the page, Cockpit and port 22 from the LAN keep
   working. The router must keep the original source address on the forward (pfSense port forwards do). Like WAN
   mode, it is tried for 1 minute until *Keep*, and the SSH password window opens 5030 to anyone for new sites.
-- **No incoming connections:** for a site behind a firewall with no port forwarding, tick *No incoming
-  connections* on its entry (*Edit*). That site then keeps an SSH tunnel open to every other site, and the others
+- **No incoming connections:** set automatically from each site's network mode. A site in LAN mode is taken to
+  have no port forwards and no public IP (a site that has either belongs in Sites only or WAN mode, to protect
+  it); Sites only and WAN mean the others can connect to it. Each site sets this on its own entry (shown in the
+  Sites list as "no incoming connections (LAN mode)"). Such a site then keeps an SSH tunnel open to every other site, and the others
   reach it through that tunnel: site switcher, sync, and sending to it. When another site sends to it, the page
   starts bbcp on the receiving site, which fetches the file itself (`bbcp -z`), so the data connection goes out from
   the receiving site to the sender's port 5031. The sender must therefore take incoming connections (ports
   5030-5032 forwarded) and have its WAN address in *Sites*. The iperf3 test works the same way round. Two sites
   that both take no incoming connections can't send to each other: they sync through the open sites, aren't
   offered as Receivers to each other, and the site switcher reaches the other one through an open site (adding
-  this machine's key there the first time, through that open site). The Sites list shows each tunnel's state. Update
-  every site's page before ticking it (older pages drop the setting when they sync).
+  this machine's key there the first time, through that open site). The Sites list shows each tunnel's state. Two sites
+  on the same LAN, both in LAN mode, therefore can't send to each other; put one of them in Sites only or WAN mode.
 - **Network mode (LAN/WAN):** for a machine whose network port has the public address itself (no NAT router). WAN mode
   on that port drops everything except TCP 5030-5032 from the other sites' addresses, replies to this machine's own
   connections, and ping/path-MTU ICMP. Other ports are not filtered.

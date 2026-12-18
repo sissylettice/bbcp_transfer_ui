@@ -1325,6 +1325,24 @@ def wan_mode():
     return net_current()["mode"] == "wan"
 
 
+def sync_own_nat():
+    """"No incoming connections" follows this machine's kept network mode: LAN means no port forwards and no
+    public IP (a machine that has either is put in Sites only or WAN to protect it), so the others can't
+    connect to it and it keeps tunnels to them instead. Sites only and WAN mean they can. Only this machine's
+    own entry is set; the change syncs like any edit (and undoes a different value pushed by another site)."""
+    st = read_json(NET_STATE_FILE, {}) if os.path.exists(NET_STATE_FILE) else {}
+    want = (st.get("kept") or {}).get("mode", "lan") == "lan"
+    with SITES_LOCK:
+        sites = load_sites()
+        me = self_site(sites)
+        if not me or me["nat"] == want:
+            return
+        me["nat"], me["t"] = want, now_ms()
+        save_sites(sites)
+    log.info("this site (%s) now %s incoming connections (%s mode)", me["name"], "takes no" if want else "takes",
+             (st.get("kept") or {}).get("mode", "lan").replace("ports", "Sites only").upper())
+
+
 _ON_LINK = {}                   # address -> (directly reachable?, when checked)
 
 
@@ -1589,6 +1607,7 @@ def api_sites_save(body):
         prev = {x["name"].lower(): x for x in old["sites"]}
         for x in new["sites"]:
             o = prev.get(x["name"].lower())
+            x["nat"] = o["nat"] if o else False      # set by each site itself from its network mode
             x["t"] = o["t"] if o and all(o[f] == x[f] for f in SITE_FIELDS) else t
         keep = {x["name"].lower() for x in new["sites"]}
         removed = {**old["removed"], **{k: t for k in prev if k not in keep}}
@@ -1882,6 +1901,11 @@ def net_watch():
                         log.warning("could not close the SSH window: %s", e)
         except (OSError, ValueError) as e:
             log.warning("could not apply the sites list to the firewall/ssh config: %s", e)
+        if helper_ok:
+            try:
+                sync_own_nat()
+            except (OSError, ValueError) as e:
+                log.warning("could not set this site's incoming connections: %s", e)
         try:
             take_joins()
             take_new_keys()
@@ -3376,7 +3400,6 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
      <input id="stUser" type="text" placeholder="user (ustv)" style="flex:0 1 90px">
      <input id="stLan" type="text" placeholder="LAN address" style="flex:1 1 130px">
      <input id="stWan" type="text" placeholder="WAN (public) address" style="flex:1 1 150px">
-     <label style="font-size:13px;color:var(--mut)" title="For a site behind a firewall with no port forwarding: it keeps a tunnel to the other sites, which reach it (and send to it) through that tunnel"><input id="stNat" type="checkbox"> No incoming connections</label>
      <button id="stAdd">Add site</button><button id="stCancel" hidden>Cancel</button>
     </div>
     <div class="tools" style="margin:8px 0 0;flex-wrap:wrap;align-items:center">
@@ -3387,7 +3410,7 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    </div>
    <div style="border-top:1px solid var(--line);margin-top:14px;padding:12px 0 0">
     <b>Network mode</b> <span id="nmState" style="font-size:13px;color:var(--mut)">checking…</span><br>
-    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
+    <small style="color:var(--mut)">LAN: no firewall from this page. WAN: the network port with the public address only lets in the other sites (their WAN addresses under Sites), on TCP <span id="nmPorts">5030 to 5032</span>; everything else arriving there is dropped, including this page and Cockpit. Sites only: for a machine behind a router that forwards TCP <span class="nmP">5030 to 5032</span> to it: on every network port, those ports only let in the other sites (their LAN and WAN addresses); nothing else is blocked. LAN also tells the other sites that they can't connect to this machine (no port forwards, no public IP), so it keeps a tunnel to them and they reach it through that. A change is tried for 1 minute and goes back by itself unless you press Keep.</small>
     <div id="nmCtl" class="tools" style="margin:8px 0 0;flex-wrap:wrap" hidden>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="lan"> LAN</label>
      <label style="font-size:14px"><input type="radio" name="nmMode" value="ports"> Sites only (behind a router)</label>
@@ -3530,7 +3553,7 @@ function renderSites(){const j=sitesData,L=$('#sitesList');
  $('#stPorts').textContent='Ports '+j.base_port+'–'+(j.base_port+2)+' (SSH, bbcp, iperf3) between sites; port 22 is not used · this machine is in '+({wan:'WAN',ports:'Sites only',lan:'LAN'}[j.mode]||'LAN')+' mode';
  L.replaceChildren(...(j.sites.length?j.sites.map(x=>el('div',{class:'row',style:'padding:6px 0'},
   el('span',{class:'nm',style:'white-space:normal'},el('b',{},label(x)),x.alias?el('span',{style:'color:var(--mut)'},' ('+x.name+')'):null,x.self?el('span',{style:'color:var(--ok)'},' · this machine'):null,el('br'),
-   el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.nat?' · no incoming connections':'')+(x.self?'':x.via_tunnel?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:''))),
+   el('small',{style:'color:var(--mut)'},x.user+' · LAN '+(x.lan||'–')+' · WAN '+(x.wan||'–')+(x.nat?' · no incoming connections (LAN mode)':'')+(x.self?'':x.via_tunnel?'':' · reached as '+x.reach+(x.ssh_port!==22?' port '+x.ssh_port:''))),
    x.tunnel?el('small',{style:'display:block;color:var(--'+(/up$|tunnel up/.test(x.tunnel)?'ok':'warn')+')'},x.tunnel):null),
   el('button',{title:'Change alias, user or addresses (the name '+x.name+' stays)',onclick:()=>editSite(x)},'Edit'),
   el('button',{onclick:()=>{if(confirm('Remove '+label(x)+' from the sites list? (Sync to tell the other sites.)'))saveSites(j.sites.filter(y=>y.name!==x.name))}},'Remove'))):
@@ -3538,11 +3561,11 @@ function renderSites(){const j=sitesData,L=$('#sitesList');
 async function saveSites(list,base){try{sitesData=await api('/api/sites_save',{base_port:base||sitesData.base_port,sites:list.map(({name,alias,user,lan,wan,nat})=>({name,alias:alias||'',user,lan,wan,nat:!!nat}))});renderSites();loadSwitcher();loadDestSites();$('#stNote').textContent='Saved. Sending it to the other sites in a few seconds…';setTimeout(loadSites,9000);return true}catch(e){$('#stNote').textContent=e.message;return false}}
 let stEditing=null;
 const stFields=['stName','stAlias','stUser','stLan','stWan'];
-function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;$('#stNat').checked=!!x.nat;
+function editSite(x){stEditing=x.name;$('#stName').value=x.name;$('#stName').disabled=true;$('#stAlias').value=x.alias||'';$('#stUser').value=x.user;$('#stLan').value=x.lan;$('#stWan').value=x.wan;
  $('#stAdd').textContent='Save site';$('#stAdd').className='pri';$('#stCancel').hidden=false;$('#stAlias').focus();$('#stNote').textContent='Editing '+label(x)+'. The name stays '+x.name+' (it is the site\'s ID).'}
-function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stNat').checked=false;$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
+function stReset(){stEditing=null;for(const id of stFields)$('#'+id).value='';$('#stName').disabled=false;$('#stAdd').textContent='Add site';$('#stAdd').className='';$('#stCancel').hidden=true}
 $('#stCancel').onclick=()=>{stReset();$('#stNote').textContent=''};
-$('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim(),nat:$('#stNat').checked};
+$('#stAdd').onclick=async()=>{const x={name:$('#stName').value.trim(),alias:$('#stAlias').value.trim(),user:$('#stUser').value.trim()||'ustv',lan:$('#stLan').value.trim(),wan:$('#stWan').value.trim()};
  if(!x.name){$('#stName').focus();return}
  if(!stEditing&&sitesData.sites.some(y=>y.name.toLowerCase()===x.name.toLowerCase())){$('#stNote').textContent='There is already a site called '+x.name+': use its Edit button.';return}
  const list=stEditing?sitesData.sites.map(y=>y.name===stEditing?{...y,...x,name:y.name}:y):[...sitesData.sites,x];
