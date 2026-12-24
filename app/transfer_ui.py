@@ -62,6 +62,7 @@ Needs: python3 (standard library only), bbcp on both machines, passwordless ssh.
 """
 import argparse
 import base64
+import errno
 import getpass
 import hashlib
 import hmac
@@ -1091,6 +1092,98 @@ def netmount(args, payload=None, timeout=120):
     return out
 
 
+# Lists a NAS's shares with Samba's client library (part of Ubuntu Desktop, used by the Files app). Runs as its own
+# process, so a dead NAS or a library crash can't hurt the page; the login comes on stdin, never argv.
+SMB_LIST_PY = r"""
+import ctypes as C, json, os, sys
+q = json.load(sys.stdin)
+def out(**kw):
+    print(json.dumps(kw), flush=True)
+    os._exit(0)
+try:
+    L = C.CDLL("libsmbclient.so.0", use_errno=True)
+except OSError:
+    out(error="nolib")
+class Dirent(C.Structure):
+    _fields_ = [("type", C.c_uint), ("dirlen", C.c_uint), ("commentlen", C.c_uint), ("comment", C.c_char_p),
+                ("namelen", C.c_uint), ("name", C.c_char * 1)]
+AUTH = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p, C.c_char_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int,
+                   C.c_void_p, C.c_int)
+def put(buf, size, text):
+    b = text.encode()[:size - 1] + b"\0"
+    C.memmove(buf, b, len(b))
+@AUTH
+def auth(ctx, srv, shr, wg, wglen, un, unlen, pw, pwlen):
+    if q["domain"]:
+        put(wg, wglen, q["domain"])
+    put(un, unlen, q["username"])
+    put(pw, pwlen, q["password"])
+def fn(name, res, *args):
+    f = getattr(L, name)
+    f.restype, f.argtypes = res, args
+    return f
+ctx = fn("smbc_new_context", C.c_void_p)()
+fn("smbc_setDebug", None, C.c_void_p, C.c_int)(ctx, 0)
+fn("smbc_setTimeout", None, C.c_void_p, C.c_int)(ctx, 8000)
+fn("smbc_setFunctionAuthDataWithContext", None, C.c_void_p, AUTH)(ctx, auth)
+# a wrong password must fail, not quietly show what a guest can see
+fn("smbc_setOptionNoAutoAnonymousLogin", None, C.c_void_p, C.c_int)(ctx, 1)
+if not fn("smbc_init_context", C.c_void_p, C.c_void_p)(ctx):
+    out(error="init", errno=C.get_errno())
+fn("smbc_set_context", C.c_void_p, C.c_void_p)(ctx)
+d = fn("smbc_opendir", C.c_int, C.c_char_p)(("smb://" + q["server"] + "/").encode())
+if d < 0:
+    e = C.get_errno()
+    out(error=os.strerror(e), errno=e)
+rd, found = fn("smbc_readdir", C.POINTER(Dirent), C.c_uint), []
+while True:
+    p = rd(d)
+    if not p:
+        break
+    if p.contents.type == 3:            # SMBC_FILE_SHARE (not printers or IPC$)
+        name = C.string_at(C.addressof(p.contents) + Dirent.name.offset).decode("utf-8", "replace")
+        found.append({"name": name, "comment": (p.contents.comment or b"").decode("utf-8", "replace")})
+out(shares=found)
+"""
+SMB_SERVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")   # same rules as the helper's add
+SMB_SHARE_RE = re.compile(r"^[A-Za-z0-9._$-]+$")
+
+
+def smb_shares(body):
+    """Shares a NAS offers to this login, for the Add network share form. Nothing is mounted or saved."""
+    q = {k: str(body.get(k, "")) for k in ("server", "username", "password", "domain")}
+    for k in ("server", "username", "domain"):
+        q[k] = q[k].strip()
+    if not SMB_SERVER_RE.match(q["server"]):
+        raise ValueError("give the NAS's IP address or host name first")
+    if not q["username"] or not q["password"]:
+        raise ValueError("fill in the NAS user and password first")
+    if any(c in v for v in q.values() for c in "\r\n\0"):
+        raise ValueError("the login must be one line")
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", SMB_LIST_PY], input=json.dumps(q), capture_output=True,
+                           text=True, timeout=25)
+        j = json.loads(r.stdout.strip().splitlines()[-1])
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{q['server']} did not answer in time")
+    except (ValueError, IndexError):
+        raise ValueError("could not read the list; type the share name instead")
+    if "error" in j:
+        code = j.get("errno")
+        if j["error"] == "nolib":
+            raise ValueError("libsmbclient is missing on this machine (sudo apt install libsmbclient0); "
+                             "type the share name instead")
+        if code in (errno.EACCES, errno.EPERM):
+            raise ValueError("the NAS refused: wrong user or password, or this user may not list shares")
+        if code in (errno.ETIMEDOUT, errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENOENT,
+                    errno.ENODEV, errno.ECONNABORTED, errno.ECONNRESET):
+            raise ValueError(f"no file sharing (SMB) answer from {q['server']}; check the address")
+        raise ValueError(f"the NAS did not give a list ({j['error']}); type the share name instead")
+    shares = [{"name": s["name"], "comment": s["comment"][:80], "ok": bool(SMB_SHARE_RE.match(s["name"]))}
+              for s in j["shares"] if not s["name"].endswith("$")]
+    return {"shares": sorted(shares, key=lambda s: s["name"].lower())}
+
+
 def busy_under(path):
     with LOCK:
         return any(i["status"] in SORT_ACTIVE + ("queued",) and
@@ -1098,6 +1191,8 @@ def busy_under(path):
 
 
 def api_shares(action, body):
+    if action == "list":
+        return smb_shares(body)
     if action == "add":
         payload = {k: str(body.get(k, "")) for k in
                    ("server", "share", "name", "username", "password", "domain", "vers")}
@@ -3479,17 +3574,19 @@ button.small{font-size:12px;padding:3px 10px;border-radius:99px}button.small.on{
    <div id="shForm" class="card" style="padding:12px 16px;margin-top:10px" hidden>
     <div class="tools" style="flex-wrap:wrap">
      <input id="shServer" type="text" placeholder="NAS address, e.g. 192.168.102.50" style="flex:1 1 200px">
-     <input id="shShare" type="text" placeholder="Share, e.g. media or media/incoming" style="flex:1 1 200px">
-     <input id="shName" type="text" placeholder="Name on this machine" style="flex:1 1 160px">
-    </div>
-    <div class="tools" style="flex-wrap:wrap">
      <input id="shUser" type="text" placeholder="NAS user" autocomplete="off" style="flex:1 1 140px">
      <input id="shPass" type="password" placeholder="NAS password" autocomplete="new-password" style="flex:1 1 140px">
      <input id="shDomain" type="text" placeholder="Domain (usually blank)" style="flex:1 1 140px">
      <label style="font-size:13px;color:var(--mut)">SMB <select id="shVers"><option>3.1.1</option><option>3.0</option><option>2.1</option></select></label>
     </div>
+    <div class="tools" style="flex-wrap:wrap">
+     <button id="shFind">List shares</button>
+     <select id="shPick" style="flex:1 1 180px" hidden></select>
+     <input id="shShare" type="text" placeholder="Share, e.g. media or media/incoming" style="flex:1 1 200px">
+     <input id="shName" type="text" placeholder="Name on this machine" style="flex:1 1 160px">
+    </div>
     <div class="tools"><button id="shSave" class="pri">Mount and save</button><button id="shCancel">Cancel</button><span id="shNote" style="font-size:13px;color:var(--mut)"></span></div>
-    <small style="color:var(--mut)">Mounted on <b>this</b> machine at /mnt/&lt;name&gt; and mounted again after a restart. Use an IP address for the NAS (.local names often fail at boot). To receive into a NAS, add it on the receiving machine's own page, then set the Receiver folder to /mnt/&lt;name&gt;.</small>
+    <small style="color:var(--mut)"><b>List shares</b> asks the NAS what this user can see; you can also type a share, a folder inside one (media/incoming) or a hidden share. Mounted on <b>this</b> machine at /mnt/&lt;name&gt; and mounted again after a restart. Use an IP address for the NAS (.local names often fail at boot). To receive into a NAS, add it on the receiving machine's own page, then set the Receiver folder to /mnt/&lt;name&gt;.</small>
    </div>
    <h3 style="margin:18px 0 8px;display:flex;align-items:center;gap:10px">Local folders <button id="lfAddBtn" style="font-size:13px;padding:4px 10px">Add local folder</button></h3>
    <div id="lfList"></div>
@@ -3861,12 +3958,24 @@ async function forceUnmount(path){if(!confirm('Force-unmount '+path+'?\n\nIts se
  try{toast('Unmounting…');const j=await api('/api/share_forceunmount',{path});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 async function shareAct(action,name){try{toast(action==='mount'?'Mounting…':'Working…');const j=await api('/api/share_'+action,{name});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}
 $('#shAddBtn').onclick=()=>{$('#shForm').hidden=!$('#shForm').hidden};
-$('#shCancel').onclick=()=>{$('#shForm').hidden=true;$('#shPass').value=''};
+$('#shCancel').onclick=()=>{$('#shForm').hidden=true;$('#shPass').value='';shReset()};
+let shSeq=0;
+function shReset(){shSeq++;const p=$('#shPick');p.hidden=true;p.replaceChildren();$('#shFind').disabled=false;$('#shNote').textContent='';$('#shNote').style.color=''}
+for(const id of['shServer','shUser','shPass','shDomain'])$('#'+id).addEventListener('input',shReset);
+$('#shPass').onkeydown=e=>{if(e.key==='Enter')$('#shFind').click()};
+$('#shFind').onclick=async()=>{shReset();const n=$('#shNote'),p=$('#shPick'),seq=shSeq;$('#shFind').disabled=true;n.textContent='Asking the NAS…';
+ try{const j=await api('/api/share_list',{server:$('#shServer').value,username:$('#shUser').value,password:$('#shPass').value,domain:$('#shDomain').value});
+  if(seq!==shSeq)return;
+  if(!j.shares.length)n.textContent='The NAS shows no shares to this user. Type the share name if you know it.';
+  else{n.textContent='';p.replaceChildren(el('option',{value:''},'Choose a share ('+j.shares.length+')'),...j.shares.map(s=>el('option',{value:s.name,disabled:!s.ok},s.name+(s.ok?(s.comment?' · '+s.comment:''):' (can\'t be mounted here: space or special character in the name)'))));p.hidden=false;p.focus()}}
+ catch(e){if(seq!==shSeq)return;n.textContent='No list: '+e.message;n.style.color='var(--bad)'}
+ $('#shFind').disabled=false};
+$('#shPick').onchange=()=>{const v=$('#shPick').value;if(v){$('#shShare').value=v;$('#shShare').oninput()}};
 $('#shShare').oninput=()=>{if(!$('#shName').dataset.touched)$('#shName').value=$('#shShare').value.split('/').filter(Boolean).pop()?.toLowerCase().replace(/[^a-z0-9_]/g,'_')||''};
 $('#shName').oninput=()=>{$('#shName').dataset.touched=1};
 $('#shSave').onclick=async()=>{const b=$('#shSave');b.disabled=true;$('#shNote').style.color='';$('#shNote').textContent='Mounting…';
  try{const j=await api('/api/share_add',{server:$('#shServer').value,share:$('#shShare').value,name:$('#shName').value,username:$('#shUser').value,password:$('#shPass').value,domain:$('#shDomain').value,vers:$('#shVers').value});
-  $('#shNote').textContent='';$('#shPass').value='';$('#shForm').hidden=true;delete $('#shName').dataset.touched;for(const id of['shServer','shShare','shName','shUser','shDomain'])$('#'+id).value='';toast(j.message);loadRoots(true)}
+  $('#shNote').textContent='';$('#shPass').value='';$('#shForm').hidden=true;delete $('#shName').dataset.touched;for(const id of['shServer','shShare','shName','shUser','shDomain'])$('#'+id).value='';shReset();toast(j.message);loadRoots(true)}
  catch(e){$('#shNote').textContent='Not mounted: '+e.message;$('#shNote').style.color='var(--bad)'}b.disabled=false};
 async function mountDev(dev){try{toast('Mounting…');await api('/api/mount',{dev});toast('Mounted');loadRoots(true)}catch(e){toast(e.message)}}
 async function eject(dev){try{toast('Unmounting…');const j=await api('/api/eject',{dev});toast(j.message);loadRoots(true)}catch(e){toast(e.message)}}

@@ -48,7 +48,8 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
 - **File dates:** received files keep the source's modified date. On SMB shares they also keep its creation date. On
   the receiver's own Linux disks, the creation date is the arrival time, because Linux can't change it.
 - **NAS shares:** *Choose files* > *Network shares* > *Add network share* mounts an SMB share at `/mnt/<name>` and
-  remounts it after a restart. Use the NAS's IP address. To receive into a NAS, add the share on the receiving
+  remounts it after a restart. Use the NAS's IP address. After the address and login, *List shares* offers the NAS's
+  shares in a dropdown; you can also type one (needed for hidden shares and folders inside a share). To receive into a NAS, add the share on the receiving
   machine's page and set the Receiver folder to `/mnt/<name>`. Don't use shares opened in the Files app
   (`/run/user/.../gvfs/...`): bbcp can't write to them.
 - **Local folders:** *Choose files* > *Local folders* > *Add local folder* offers a folder on the machine's own disks

@@ -79,7 +79,7 @@ if [ -r /etc/os-release ]; then
 fi
 
 say "Installing packages"
-PKGS=(build-essential git python3 openssh-server iperf3 ethtool cifs-utils zlib1g-dev libssl-dev cockpit curl nftables)
+PKGS=(build-essential git python3 openssh-server iperf3 ethtool cifs-utils libsmbclient0 zlib1g-dev libssl-dev cockpit curl nftables)
 [ "$IS_SENDER" = 1 ] && PKGS+=(udisks2)
 [ "$WITH_RCLONE" = 1 ] && PKGS+=(rclone)
 run apt-get update
