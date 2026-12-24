@@ -118,6 +118,12 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
 - **Always run with `-n -j`.** By default the receiver reports its own hostname and the sender connects to that name,
   not to the IP typed (fails with no DNS; Ubuntu maps the hostname to 127.0.1.1). `-j` (not in `bbcp -h`) uses the typed
   address. Confirmed with strace in a test where the hostname resolved elsewhere.
+- **bbcp looks up a name for every incoming stream, even with `-n`** (`Accept` -> `Name` -> `Resolve`, `getnameinfo`).
+  If the reverse DNS of the sender's IP never answers, that is about 8 s per stream (seen 2026-12-24: AMV-51
+  160.72.98.132 -> ER-Dell, 32 GB at 1.4 Gbps, "Accept timed out"; listen queue is only 8). `install.sh` patches
+  `Resolve` to `NI_NUMERICHOST` (user wants IPs only). Only the receiving end needs the patch; it works with unpatched
+  bbcp on the other end. Patched: 7.8 Gbps for the same file. Existing machines need `install.sh --rebuild-bbcp`
+  (Setup > Updates does not update bbcp).
 - **A bare relative source (`bbcp test.bin host:/x`) segfaults at exit (signal 11, exit 255)** though data arrives.
   `./test.bin` or an absolute path is fine. The page uses absolute paths.
 - **bbcp's free-space check always fails on network shares** ("Insufficient space to copy all the files", exit 28).

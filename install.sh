@@ -105,6 +105,12 @@ else
   if [ "$DRY_RUN" = 1 ]; then BUILD=/tmp/bbcp-build; else BUILD="$(mktemp -d)"; fi
   run git clone "$BBCP_REPO" "$BUILD/bbcp"
   run git -C "$BUILD/bbcp" checkout --quiet "$BBCP_COMMIT"
+  # Use plain IP addresses only: bbcp looks up a name for every incoming stream, even with -n, and waits
+  # about 8 s for each one when the DNS for that address does not answer (16 streams = 2 minutes per file).
+  run sed -i 's/sizeof(hBuff)-2, 0, 0, 0)/sizeof(hBuff)-2, 0, 0, NI_NUMERICHOST)/' "$BUILD/bbcp/src/bbcp_NetAddrInfo.C"
+  if [ "$DRY_RUN" = 0 ]; then
+    grep -q 'sizeof(hBuff)-2, 0, 0, NI_NUMERICHOST)' "$BUILD/bbcp/src/bbcp_NetAddrInfo.C" || die "bbcp IP-only patch did not apply"
+  fi
   # The 2020 sources need an older C++ standard and no -lnsl on Ubuntu 24.04.
   run make -C "$BUILD/bbcp/src" \
       ENVCFLAGS="-Dunix -D_BSD -D_ALL_SOURCE -std=gnu++11" \
