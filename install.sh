@@ -91,6 +91,38 @@ if [ "$TUNING" = 1 ]; then
   say "TCP tuning for the long-distance link"
   run install -m 644 "$HERE/config/99-transfer.conf" /etc/sysctl.d/99-transfer.conf
   run sysctl --system >/dev/null
+
+  # Ubuntu's default receive buffer (512) drops packets near 10 Gbps. Saved in the port's connection only:
+  # changing it live drops the network for a few seconds, which could cut off a remote install.
+  say "Receive buffer of the 10G ports"
+  if ! command -v nmcli >/dev/null 2>&1 || ! command -v ethtool >/dev/null 2>&1; then
+    echo "   skipped: needs NetworkManager and ethtool"
+  else
+    for D in /sys/class/net/*; do
+      [ -e "$D/device" ] || continue
+      DEV="${D##*/}"
+      MODES="$(LC_ALL=C ethtool "$DEV" 2>/dev/null || true)"
+      [[ "$MODES" =~ (10000|25000|40000|50000|100000)base ]] || continue
+      read -r RING_MAX RING_NOW <<<"$(LC_ALL=C ethtool -g "$DEV" 2>/dev/null | awk '/^RX:/{printf "%s ", $2}' || true)" || true
+      [[ "${RING_MAX:-}" =~ ^[0-9]+$ && "${RING_NOW:-}" =~ ^[0-9]+$ ]] || continue
+      WANT=4096; [ "$RING_MAX" -ge "$WANT" ] || WANT="$RING_MAX"
+      UUID="$(nmcli -g GENERAL.CON-UUID device show "$DEV" 2>/dev/null || true)"
+      if [ -z "$UUID" ]; then
+        echo "   $DEV: not connected; run install.sh again if you start using this port"
+        continue
+      fi
+      SAVED="$(nmcli -g ethtool.ring-rx connection show "$UUID" 2>/dev/null || true)"
+      if [[ "$SAVED" =~ ^[0-9]+$ ]] && [ "$SAVED" -gt 0 ]; then
+        echo "   $DEV: already set to $SAVED"
+        continue
+      fi
+      if run nmcli connection modify "$UUID" ethtool.ring-rx "$WANT"; then
+        [ "$RING_NOW" -ge "$WANT" ] || echo "   $DEV: $RING_NOW now, $WANT after the next restart"
+      else
+        echo "   $DEV: could not be saved (transfers still work)"
+      fi
+    done
+  fi
 fi
 
 if [ "$DESKTOP_HARDENING" = 1 ]; then

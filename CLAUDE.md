@@ -157,6 +157,12 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   port on) sends replies out that port: the WAN address stops answering entirely (no ping either; looks like a
   timeout). Fix: `ipv4.never-default yes` on that connection, or turn it off. The Network mode card warns
   (`api_net` "routes": `ip route get` for 1.1.1.1 and each public peer; dev != WAN iface).
+- 10G card receive buffer (ring): the default 512 dropped packets on ER-JET near full speed (`rx_missed_errors`, 0.04 %);
+  4096 stopped it (2026-12-24, no speed change: iperf3 8.5, bbcp 7.1-7.3 Gbps). `install.sh` saves `ethtool.ring-rx`
+  4096 in the NetworkManager profile of each connected 10G port, never live (`ethtool -G` drops the link for seconds).
+  Link speed test (`PORT_SH`, `port_result`) shows ring and drops on both ends, warns above 0.01 % (since the last test
+  if there was one). No page control for it, on purpose.
+- MC-54's site has a 1 Gbps internet line (iperf3 0.9 Gbps both ways to both sites); its own port links at 10G.
 - Ports between sites: TCP 5030-5032 (SSH via redirect, bbcp, iperf3); 22 still works on the LAN. Never forward 9090
   (Cockpit) or 8080 (page): the site switcher relays the page over SSH.
 - Public port 22 is acceptable only with key-only logins, `AllowUsers`, fail2ban, or (better) a source-IP restriction or VPN.

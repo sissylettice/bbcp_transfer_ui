@@ -496,29 +496,85 @@ def _res(label, mbs=None, note="", ok=True):
     return out
 
 
+RING_WANT = 4096        # receive buffer for 10G ports (Ubuntu's default 512 drops packets near full speed)
+PORT_SEEN = {}          # (machine, port) -> (packets, dropped) at the last link test
+# Facts about the port that leads to address $1 (or, without $1, to whoever opened this ssh connection).
+PORT_SH = r"""
+export LC_ALL=C PATH="$PATH:/usr/sbin:/sbin"
+a="$1"; [ -n "$a" ] || a="${SSH_CONNECTION%% *}"
+r=$(ip -o route get "$a" 2>&1) || { echo "err=$r"; exit 0; }
+d=$(echo "$r" | sed -n 's/.* dev \([^ ]*\).*/\1/p'); [ -n "$d" ] || { echo "err=no route"; exit 0; }
+echo "dev=$d"; echo "src=$(echo "$r" | sed -n 's/.* src \([^ ]*\).*/\1/p')"
+s=/sys/class/net/$d
+echo "speed=$(cat $s/speed 2>/dev/null)"
+echo "packets=$(cat $s/statistics/rx_packets 2>/dev/null)"
+echo "dropped=$(cat $s/statistics/rx_missed_errors 2>/dev/null)"
+echo "ring=$(ethtool -g "$d" 2>/dev/null | awk '/^RX:/{printf "%s ", $2}')"
+echo "con=$(nmcli -e no -g GENERAL.CONNECTION device show "$d" 2>/dev/null)"
+"""
+
+
+def port_facts(text):
+    kv = dict(ln.split("=", 1) for ln in text.splitlines() if "=" in ln)
+
+    def num(v):
+        return int(v) if v.isdigit() else None
+    ring = [num(v) for v in kv.get("ring", "").split()]         # [maximum, current]
+    f = {k: kv.get(k, "").strip() for k in ("err", "dev", "src", "con")}
+    f.update({k: num(kv.get(k, "").strip()) for k in ("speed", "packets", "dropped")})
+    f["ring_max"], f["ring"] = ring if len(ring) == 2 else (None, None)
+    return f
+
+
+def port_result(label, where, f):
+    """One line of the link test: speed, receive buffer and packets the network card had to drop."""
+    if not f["dev"]:
+        return _res(label, note=f["err"] or "could not read the port", ok=False)
+    note = [f["dev"] + (f", {f['src']}" if f["src"] else "")]
+    out = {"label": label, "ok": True}
+    if f["speed"]:
+        out["value"] = f"{f['speed']} Mb/s"
+        if f["speed"] < 10000:
+            out["ok"] = False
+            note.append("below 10G: wrong port, cable or switch?")
+    else:
+        note.append("speed unknown")
+    if f["ring"]:
+        note.append(f"buffer {f['ring']}")
+    if f["dropped"] is not None and f["packets"] is not None:
+        key = (where, f["dev"])
+        old, PORT_SEEN[key] = PORT_SEEN.get(key), (f["packets"], f["dropped"])
+        note.append(f"{f['dropped']:,} dropped since restart")
+        got, lost = f["packets"], f["dropped"]
+        if old and got >= old[0] and lost >= old[1]:            # else first test, or the machine restarted
+            got, lost = got - old[0], lost - old[1]
+            note[-1] += f", {lost:,} since the last test"
+        want = min(RING_WANT, f["ring_max"] or 0)
+        small = bool(f["ring"]) and f["ring"] < want
+        if lost > 100 and lost > got / 10000 and (small or old):       # more than 0.01 %
+            out["ok"] = False
+            if small:
+                note.append(f"the buffer is too small. On {where}, when nothing is sending (the network drops for a "
+                            f"few seconds): sudo ethtool -G {f['dev']} rx {want}" +
+                            (f"   and to keep it: sudo nmcli connection modify {shlex.quote(f['con'])} "
+                             f"ethtool.ring-rx {want}" if f["con"] else ""))
+            else:
+                note.append(f"{where} cannot keep up with what arrives")
+    out["note"] = " · ".join(note)
+    return out
+
+
 def test_link():
-    import socket
-    try:
-        ip = socket.gethostbyname(CFG.ssh_host)
-    except OSError as e:
-        return [_res("Link", note=f"cannot resolve {CFG.ssh_host}: {e}", ok=False)]
-    r = subprocess.run(["ip", "-o", "route", "get", ip], capture_output=True, text=True)
-    m = re.search(r"dev (\S+)", r.stdout)
-    if not m:
-        return [_res("Link", note=r.stderr.strip() or "no route", ok=False)]
-    dev = m.group(1)
-    src = re.search(r"src (\S+)", r.stdout)
-    try:
-        with open(f"/sys/class/net/{dev}/speed") as f:
-            speed = int(f.read().strip())
-    except (OSError, ValueError):
-        speed = None
-    note = f"{dev}" + (f", from {src.group(1)}" if src else "")
-    if speed is None:
-        return [_res("Link to receiver", note=note + " (speed unknown)")]
-    ok = speed >= 10000
-    return [{"label": "Link to receiver", "ok": ok, "value": f"{speed} Mb/s",
-             "note": note + ("" if ok else " (below 10G: wrong port, cable or switch?)")}]
+    r = subprocess.run(["sh", "-c", PORT_SH, "sh", CFG.ssh_host], capture_output=True, text=True, timeout=20)
+    out = [port_result("This machine's port", "this machine", port_facts(r.stdout))]
+    # A receiver behind a tunnel sees this ssh connection come from itself: ask about this machine's address.
+    addr = pull_address().split("@", 1)[1] if receiver_site() else ""
+    r = ssh(f"sh -c {shlex.quote(PORT_SH)} sh {shlex.quote(addr)}", timeout=20)
+    if r.returncode != 0:
+        out.append(_res("Receiver's port", note=(r.stderr or r.stdout).strip()[-200:] or "no answer", ok=False))
+    else:
+        out.append(port_result("Receiver's port", CFG.ssh_host, port_facts(r.stdout)))
+    return out
 
 
 def iperf_port():
@@ -3731,7 +3787,7 @@ function showTab(n){
 $('#tabTests').onclick=()=>{loadSsh();loadKeys();loadSites();loadNet();showTab('tests')};
 const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function runTest(kind,keep){const out=$('#tout');const box=document.createElement('div');box.className='row';box.innerHTML='<span class="nm">'+kind+': running…</span>';if(!keep)out.innerHTML='';out.appendChild(box);
- try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad)">'+kind+': '+esc(e.message)+'</span>'}}
+ try{const j=await api('/api/test',{kind,path:$('#tpath').value.trim()});box.outerHTML=j.results.map(r=>'<div class="row"><span class="nm" style="white-space:normal;overflow-wrap:anywhere;user-select:text"><b>'+esc(r.label)+'</b> <span style="color:var(--mut)">'+esc(r.note||'')+'</span></span><b style="color:var(--'+(r.ok?'ok':'bad')+')">'+esc(r.value||(r.ok?'':'failed'))+'</b></div>').join('')}catch(e){box.innerHTML='<span class="nm" style="color:var(--bad);white-space:normal">'+kind+': '+esc(e.message)+'</span>'}}
 for(const k of['link','net','read','write'])$('#t'+k[0].toUpperCase()+k.slice(1)).onclick=async()=>{const b=event.target;b.disabled=true;await runTest(k,false);b.disabled=false};
 $('#tAll').onclick=async()=>{const b=$('#tAll');b.disabled=true;$('#tout').innerHTML='';for(const k of['link','net','read','write'])await runTest(k,true);b.disabled=false};
 $('#tabChoose').onclick=()=>showTab('choose');$('#setupBtn').onclick=()=>$('#tabTests').click();

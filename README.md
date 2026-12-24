@@ -42,6 +42,8 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
   iperf3, source-drive read, receiver write). From the top: the Sites as one-click receivers, then the
   receiver's network shares, drives and Local folders as one-click folders, then the receiver and folder boxes with
   Connect.
+- **Link speed test:** for this machine's port and the receiver's, shows the speed, the receive buffer and how many
+  packets the network card dropped. If a small buffer is losing packets, it shows the commands that fix it.
 - **Files already on the receiver** are held until you choose. The transfers list shows them as *already there*, with
   the receiver's size and date, and offers *Skip*, *Replace* or *Keep both* (saves the new copy as `name (2).ext`).
   A banner offers the same choice for all of them at once.
@@ -144,7 +146,7 @@ To copy a key by hand instead: `ssh-copy-id -p 5030 user@<other-machine-ip>`.
 install.sh                      installer
 app/transfer_ui.py              the web page
 app/transfer_netmount.py        root helper (NAS shares, firewall, SSH password logins, page password)
-config/99-transfer.conf         TCP tuning (BBR, 64 MB buffers)
+config/99-transfer.conf         TCP tuning (BBR, 64 MB buffers); install.sh also sets the 10G ports' receive buffer
 config/50-udisks-transfer.rules lets the plugdev group mount drives headless
 config/transfer-ui.service.in   systemd unit template
 ```
