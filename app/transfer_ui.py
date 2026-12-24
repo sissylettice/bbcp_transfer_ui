@@ -2471,7 +2471,38 @@ def stop_tool(proc):
     threading.Timer(5, sig, (signal.SIGKILL,)).start()
 
 
-def run_tool(it, cmd):
+# Every bbcp copy listens on the same data port (base+1) until its streams are connected, so two copies starting
+# together fail with "Address already in use". Only one may be starting at a time; once it moves data the next goes.
+START_GATE = threading.Lock()
+START_MAX = 60          # seconds; a copy that shows no progress by then no longer holds up the others
+
+
+def run_in_turn(it, cmd):
+    """run_tool, but wait until no other bbcp copy is starting. (None, "") if cancelled while waiting."""
+    if CFG.tool != "bbcp":
+        return run_tool(it, cmd)
+    while not START_GATE.acquire(timeout=0.5):
+        if it.get("_cancel"):
+            return None, ""
+    once = threading.Lock()
+
+    def started():                      # first progress line, the end of the copy or START_MAX: whichever is first
+        if once.acquire(blocking=False):
+            START_GATE.release()
+
+    timer = threading.Timer(START_MAX, started)
+    timer.daemon = True
+    try:
+        timer.start()
+        if it.get("_cancel"):
+            return None, ""
+        return run_tool(it, cmd, started)
+    finally:
+        timer.cancel()
+        started()
+
+
+def run_tool(it, cmd, on_progress=None):
     # Own process group (start_new_session), so Cancel can stop bbcp and everything it started.
     # stdin stays an open pipe: a copy started on the receiver (remote_wrapped) stops when it closes.
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2493,6 +2524,8 @@ def run_tool(it, cmd):
             m = CFG.pct_re.search(line)
             if m:
                 progress(it, min(int(m.group(1)), 100))
+                if on_progress:
+                    on_progress()
     rc = proc.wait()
     proc.stdin.close()
     it["_proc"] = None
@@ -2707,7 +2740,7 @@ def transfer(it):
         cmd = build_cmd(src, tmp)
         set_item(it, save=False, attempts=attempt)
         try:
-            rc, tail = run_tool(it, cmd)
+            rc, tail = run_in_turn(it, cmd)
         except OSError as e:
             return fail(it, f"cannot run {CFG.tool}: {e}")
         if it.get("_cancel"):

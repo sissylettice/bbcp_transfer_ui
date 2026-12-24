@@ -133,6 +133,10 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   Data port defaults to 5031; all streams use that one port. Progress line: `bbcp: 261209 16:33:58  6% done; 20.1 MB/s`.
 - bbcp forks copies of itself (and ssh): SIGTERM to the first process alone leaves the others sending to the end.
   The page starts each transfer in its own process group and Cancel signals the group (SIGKILL after 5 s).
+- Copies that start together collide on the one data port ("Address already in use binding socket", exit 255); once
+  the streams are connected the port is free again. `run_in_turn` (START_GATE) lets one copy start at a time, until its
+  first progress line, its end or 60 s. Per page only: two machines starting to send to the same receiver at the same
+  moment can still collide (the retries cover it). Tested 2026-12-24: 3 at once, about 3 s apart, 7.5 Gbps in total.
 - Dates: after the final rename the page sets the source's modified time (`touch`) and, on SMB receivers only,
   its creation time (`user.cifs.creationtime` xattr; source btime via `stat -c %.9W`). Must be after the rename:
   renaming on the Synology share reset mtime. ext4/exFAT receivers can't take a creation time. Verified 2026-12-11.
