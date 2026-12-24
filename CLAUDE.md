@@ -44,8 +44,8 @@ https://claude.ai/artifact/UzEgKnABv5dg8GDbyupyp7
   units are touched), login in `/etc/transfer-ui/smb/<name>.cred` (600). Not fstab, so a bad entry can't block boot.
   "List shares" in the add form (`smb_shares`, `/api/share_list`, 2026-12-24): ctypes on `libsmbclient.so.0` (in Ubuntu
   Desktop) in a child python, login on stdin, no root, nothing saved; anonymous fallback off so a wrong password fails.
-  Hidden `$` shares are left out; names the helper refuses (spaces) are shown disabled. Tested only against a local
-  Samba 4.19 (good/wrong login, no server), not yet a real NAS.
+  Hidden `$` shares are left out; names the helper refuses (spaces) are shown disabled. Tested against a local
+  Samba 4.19 (good/wrong login, no server); the user confirmed it on MC-54 with a real NAS (2026-12-24).
   A dead NAS (server gone) makes any stat/statvfs/realpath on its mount hang, so the page never touches CIFS/NFS
   mounts directly: `alive()` probes them in a thread with a 3 s limit (one probe per share at a time) and
   `detect_mounts()` uses /proc/mounts paths as-is. Dead shares get "Force unmount" (helper `forceunmount PATH`:
